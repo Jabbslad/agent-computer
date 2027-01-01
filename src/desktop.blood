@@ -109,20 +109,47 @@ priv fn ready(dir: str) -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails
 
 // Start applications from the user manager, not the agent's credential-bearing environment.
 priv fn launch(s: Session, args: std.Vec<str>, options: std.Vec<str> = []) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let lock = std.sys.Fs.lock_path("${s.dir}.launch")?
+    defer std.sys.Fs.Lock.release(move lock)
+    let .Some(policy) = policy_for(s.dir)? else { std.sys.Stdio.eprintln("Invalid sandbox policy"); return 1 }
     let .Some(program) = std.sys.which(args[1], .AllowScripts) else {
         std.sys.Stdio.eprintln("Program not found: ${args[1]}")
         return 1
     }
-    let cmd: std.Vec<str> = ["systemd-run", "--user", "--collect", "--quiet", "--service-type=exec", "--same-dir",
+    let cmd: std.Vec<str> = ["systemd-run", "--user", "--collect", "--quiet", "--service-type=exec",
         "--property=BindsTo=agent-computer.service", "--property=After=agent-computer.service",
         "--property=UnsetEnvironment=DISPLAY WAYLAND_SOCKET AT_SPI_BUS_ADDRESS EXA_API_KEY NO_AT_BRIDGE",
         "--setenv=GTK_A11Y=atspi", "--setenv=QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1",
         "--setenv=XDG_RUNTIME_DIR=${s.dir}", "--setenv=WAYLAND_DISPLAY=${s.display}",
         "--setenv=HYPRLAND_INSTANCE_SIGNATURE=${s.instance}", "--setenv=DBUS_SESSION_BUS_ADDRESS=${s.bus}",
         "--expand-environment=no"]
-    for option in options { cmd.push(option.clone()) }
-    cmd.push("--")
-    cmd.push(program)
+    if args[0] == "run" { cmd.push("--pipe"); cmd.push("--wait") }
+    if policy.mode == "sandbox" {
+        if !options.is_empty() { std.sys.Stdio.eprintln("Browser profiles are unavailable in sandbox mode"); return 7 }
+        let isolation = jail(policy, "${s.dir}/${s.display}")?
+        if isolation.is_empty() { return 7 }
+        cmd.push("--property=NoNewPrivileges=yes")
+        cmd.push("--property=UMask=0077")
+        cmd.push("--working-directory=/")
+        cmd.push("--")
+        for word in isolation { cmd.push(word.clone()) }
+        // Preserve the basename for multi-call binaries such as coreutils.
+        let resolved = std.sys.Fs.resolve(program)?
+        if program.starts_with("/bin/") || program.starts_with("/usr/") || program.starts_with("/nix/store/") || program.starts_with("/run/current-system/sw/") {
+            cmd.push(program)
+        } else if resolved.starts_with("/nix/store/") {
+            cmd.push(resolved)
+        } else {
+            // A project executable must be addressed by its in-sandbox path.
+            std.sys.Stdio.eprintln("Use a system executable or invoke a project script via its interpreter")
+            return 7
+        }
+    } else {
+        cmd.push("--same-dir")
+        for option in options { cmd.push(option.clone()) }
+        cmd.push("--")
+        cmd.push(program)
+    }
     for i in 2..args.len() { cmd.push(args[i].clone()) }
     run(cmd)?
 }

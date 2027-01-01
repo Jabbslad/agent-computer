@@ -67,6 +67,24 @@ agent-computer --help
 
 The desktop survives the agent exiting. `agent-computer stop` closes it and its managed apps; save work first. For startup failures see `journalctl --user -u agent-computer.service -b`. `doctor` doesn't test GPU buffer sharing, verify a keybinding, or guarantee that a particular app supports accessibility.
 
+## Restricted launches (0.8, experimental)
+
+Use `agent-computer doctor --security` to probe Bubblewrap and user namespaces. With the desktop stopped:
+
+```sh
+agent-computer start --sandbox --read-only "$HOME/dev/reference" --read-write "$HOME/dev/application"
+agent-computer permissions --json
+agent-computer run ls /projects/0
+agent-computer launch PROGRAM
+agent-computer stop
+```
+
+`launch` starts a transient service. `run` waits and returns its output/status. The sandbox policy applies to apps started by these commands, **not the agent itself, the trusted compositor, or other programs run by your account**. A failed namespace setup does not retry outside Bubblewrap. Stop before changing modes. `stop` clears the policy; ordinary on-demand startup is private, not sandboxed.
+
+Each restricted launch gets an empty environment rebuilt from an allowlist, a temporary home, private PID, mount, IPC and network namespaces, minimal `/dev`, software rendering and the nested Wayland socket. No host session bus, compositor IPC, GPU, home mount or inherited accessibility bus. AT-SPI and managed browser profiles are unavailable in this mode. System executables and libraries (including the world-readable Nix store) are mounted read-only. Bubblewrap with `--disable-userns` and unprivileged user namespaces are required. Applications needing additional namespaces or hardware can fail.
+
+Network access is off unless `--network` is specified. That shares the host network including loopback and abstract sockets. Project grants are mounted in order at `/projects/0`, `/projects/1`, etc. Only grant trusted, dedicated directories without secrets, special mounts or sockets. Writable projects can change files your host will later execute. Applications share the nested display; do not mix trusted and untrusted work. This is not a VM or an audited hostile-code boundary. Avoid credentials in arguments or logs.
+
 ## Visual regression checks (0.7)
 
 ```sh

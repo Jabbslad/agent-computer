@@ -8,6 +8,7 @@
   at-spi2-core,
   glib,
   dbus,
+  bubblewrap,
   grim,
   ffmpeg-headless,
   wf-recorder,
@@ -31,6 +32,7 @@ let
   };
   tools = lib.makeBinPath [
     dbus
+    bubblewrap
     grim
     ffmpeg-headless
     wf-recorder
@@ -47,7 +49,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "agent-computer";
-  version = "0.7.0";
+  version = "0.8.0";
   src = ../.;
   buildInputs = libraries;
   nativeBuildInputs = [

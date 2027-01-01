@@ -1,0 +1,132 @@
+namespace computer
+
+@derive(std.Json)
+priv struct Grant { source: str, destination: str, writable: bool, device: u64, inode: u64 }
+
+@derive(std.Json)
+priv struct Policy { mode: str, network: bool, grants: std.Vec<Grant> }
+
+priv fn trusted_directory(path: str, home: str) -> bool {
+    if !path.starts_with("/") || path == "/" || path.contains("\n") || path.contains("\r") { return false }
+    if home == "" || path == home || home.starts_with("$path/") { return false }
+    for root in ["/proc", "/sys", "/dev", "/run", "/etc", "/nix", "/usr", "/var/run", "/tmp", "$home/.ssh", "$home/.gnupg", "$home/.config", "$home/.local/share/keyrings"] {
+        if path == root || (root != "/tmp" && path.starts_with("$root/")) { return false }
+    }
+    true
+}
+
+priv fn requested(args: std.Vec<str>) -> std.Option<Policy> needs { std.sys.Fs, std.sys.Env } {
+    if args.len() < 2 || args[1] != "--sandbox" { return .None }
+    let policy = Policy { mode: "sandbox", network: false, grants: [] }
+    let home = std.os.env("HOME") ?? ""
+    let i: u64 = 2
+    while i < args.len() {
+        let flag = args[i].clone()
+        i += 1
+        if flag == "--network" && !policy.network { policy.network = true; continue }
+        if (flag != "--read-only" && flag != "--read-write") || i == args.len() || args[i] == "" { return .None }
+        let path = std.sys.Fs.resolve(args[i]) ?? { return .None }
+        i += 1
+        if !trusted_directory(path, home) { return .None }
+        let stat = std.sys.Fs.stat(path) ?? { return .None }
+        if stat.kind != std.sys.FileKind.Dir { return .None }
+        for grant in policy.grants {
+            if path == grant.source || path.starts_with("${grant.source}/") || grant.source.starts_with("$path/") { return .None }
+        }
+        let index = policy.grants.len()
+        policy.grants.push(Grant { source: path, destination: "/projects/$index", writable: flag == "--read-write", device: stat.dev, inode: stat.inode })
+    }
+    .Some(policy)
+}
+
+// Store the restriction outside systemd's disposable RuntimeDirectory. A crash
+// or failed startup must not turn the next launch into a private-mode launch.
+priv fn policy_path(dir: str) -> str { "$dir.policy" }
+
+priv fn policy_for(dir: str) -> std.Option<Policy> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = policy_path(dir)
+    if !std.sys.Fs.exists(file)? { return .Some(Policy { mode: "private", network: true, grants: [] }) }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(file, 65536)?
+    let p: Policy = std.json.decode_bytes(raw.view_of()) ?? { return .None }
+    if p.mode != "sandbox" { return .None }
+    .Some(p)
+}
+
+priv fn permissions(dir: str, json: bool) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let .Some(p) = policy_for(dir)? else { std.sys.Stdio.eprintln("Invalid sandbox policy"); return 1 }
+    if json { std.sys.Stdio.write_out("${std.json.encode(p)}\n")?; return 0 }
+    let network = if p.network { "shared" } else { "disabled" }
+    std.sys.Stdio.write_out("Mode: ${p.mode}\nNetwork: $network\n")?
+    if p.mode == "sandbox" { std.sys.Stdio.write_out("Home: temporary per launch\nDevices: minimal, software rendering\n")? }
+    for grant in p.grants {
+        let label = if grant.writable { "read-write" } else { "read-only" }
+        std.sys.Stdio.write_out("$label: ${grant.source} -> ${grant.destination}\n")?
+    }
+    0
+}
+
+priv fn mount(mut cmd: std.Vec<str>, source: str, dest: str, writable: bool) {
+    cmd.push(if writable { "--bind" } else { "--ro-bind" })
+    cmd.push(source.clone())
+    cmd.push(dest.clone())
+}
+
+// A fresh root, not a bind of /. Only the nested Wayland socket crosses the
+// boundary. In particular, don't expose the compositor IPC or session bus.
+priv fn jail(p: Policy, display: str) -> std.Vec<str> needs { std.sys.Host } fails { std.sys.IoError } {
+    let .Some(bwrap) = std.sys.which("bwrap", .BinaryOnly) else { std.sys.Stdio.eprintln("Bubblewrap is required for sandbox mode"); return [] }
+    let cmd: std.Vec<str> = [bwrap, "--unshare-all", "--unshare-user", "--disable-userns", "--new-session", "--die-with-parent",
+        "--cap-drop", "ALL", "--clearenv", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+        "--perms", "0700", "--dir", "/home/agent", "--perms", "0700", "--dir", "/run/agent",
+        "--setenv", "HOME", "/home/agent", "--setenv", "USER", "agent", "--setenv", "LANG", "C.UTF-8",
+        "--setenv", "PATH", "/run/current-system/sw/bin:/usr/bin:/bin", "--setenv", "XDG_RUNTIME_DIR", "/run/agent",
+        "--setenv", "WAYLAND_DISPLAY", "wayland-0", "--setenv", "XDG_SESSION_TYPE", "wayland",
+        "--setenv", "GDK_BACKEND", "wayland", "--setenv", "QT_QPA_PLATFORM", "wayland",
+        "--setenv", "LIBGL_ALWAYS_SOFTWARE", "1", "--setenv", "QT_QUICK_BACKEND", "software", "--chdir", "/home/agent"]
+    for path in ["/usr", "/bin", "/lib", "/lib64", "/nix/store", "/run/current-system/sw", "/etc/fonts", "/etc/ld.so.cache", "/etc/localtime"] {
+        if std.sys.Fs.exists(path)? { mount(mut cmd, path, path, false) }
+    }
+    if display != "" { mount(mut cmd, display, "/run/agent/wayland-0", false) }
+    if p.network {
+        cmd.push("--share-net")
+        for path in ["/etc/resolv.conf", "/etc/hosts", "/etc/ssl/certs"] {
+            if std.sys.Fs.exists(path)? { mount(mut cmd, path, path, false) }
+        }
+    }
+    for grant in p.grants {
+        let stat = std.sys.Fs.stat(grant.source)?
+        if stat.kind != std.sys.FileKind.Dir || stat.dev != grant.device || stat.inode != grant.inode || std.sys.Fs.resolve(grant.source)? != grant.source {
+            std.sys.Stdio.eprintln("Granted directory changed; restart the sandbox")
+            return []
+        }
+        mount(mut cmd, grant.source, grant.destination, grant.writable)
+    }
+    cmd.push("--")
+    cmd
+}
+
+priv fn probe(p: Policy, display: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let cmd = jail(p, display)?
+    if cmd.is_empty() { return 7 }
+    cmd.push("true")
+    if run(cmd)? != 0 { std.sys.Stdio.eprintln("Bubblewrap isolation failed; refusing unrestricted fallback"); return 7 }
+    0
+}
+
+priv fn security_doctor() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let runtime = std.os.env("XDG_RUNTIME_DIR") ?? ""
+    let display = std.os.env("WAYLAND_DISPLAY") ?? ""
+    if !runtime.starts_with("/") || display.contains("/") || !socket("$runtime/$display") { std.sys.Stdio.eprintln("Missing Wayland socket"); return 1 }
+    let policy = Policy { mode: "sandbox", network: false, grants: [] }
+    if probe(policy, "")? != 0 { return 7 }
+    if run(["systemd-run", "--user", "--quiet", "--wait", "--collect", "--property=NoNewPrivileges=yes", "--", "true"])? != 0 { return 1 }
+    std.sys.Stdio.write_out("Bubblewrap namespaces, private mounts, user systemd and host display socket available. Run the live isolation tests before trusting a new host.\n")?
+    0
+}
+
+test "sandbox excludes host roots and personal credential directories" {
+    for path in ["/", "/run/user/1000", "/home", "/home/test", "/home/test/.ssh", "/dev/dri", "/tmp"] {
+        assert !trusted_directory(path, "/home/test")
+    }
+    assert trusted_directory("/home/test/dev/project", "/home/test")
+}
