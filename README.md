@@ -112,7 +112,19 @@ With `--window`, coordinates are logical pixels from the top left of the window.
 
 `key` accepts XKB key names (`Return`, `Escape`, `Left`, `plus`) and modifiers `ctrl`, `alt`, `shift`, `super` and `altgr`, e.g. `ctrl+shift+t`. `type` enters literal text. Never supply secrets as arguments.
 
-Targeted input rechecks focus, PID and geometry before sending input. It conservatively refuses overlay layers and ambiguous pointer hits, including overlapping windows. This is not atomic: focus can still change during input. Inspect the result before continuing. `--window` does not scope accessibility commands. Foreground input remains disabled.
+Targeted input rechecks focus, PID and geometry before sending input. It conservatively refuses overlay layers and ambiguous pointer hits, including overlapping windows. This is not atomic: focus can still change during input. Inspect the result before continuing. Foreground input remains disabled.
+
+## Semantic snapshots (0.4)
+
+```sh
+agent-computer snapshot --window zenity --interactive
+agent-computer fill 8 'Example'   # use the ID returned by your snapshot
+agent-computer clear Search --window zenity
+agent-computer snapshot --window zenity --diff
+agent-computer press Confirm --window zenity
+```
+
+`--role`, `--find`, `--interactive` and `--json` (one record per line) filter or format snapshots. IDs refer to the latest snapshot, not tree indices. The private session caches names, roles, states and PID/object paths, not field values. A different scope replaces the baseline. Numeric targets are IDs. Actions re-read the tree and refuse stale, disabled and ambiguous targets. Fill and clear require editable text and verify readback. Arguments are visible to other processes: never pass credentials. `controls`, `read`, `press`, `fill`, `clear`, `snapshot` and `expect`/`wait` for text or controls accept `--window CLASS_OR_ADDRESS`. Scoping requires a unique PID and matching accessible window title; unsupported apps may need screenshots.
 
 ## License
 

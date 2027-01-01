@@ -3,6 +3,14 @@ namespace computer
 // libatspi's GError** is optional. Do not activate a control if traversal failed.
 priv extern service Spi {
     fn init() -> i32 = "atspi_init"
+    fn pid(node: u64, error: u64) -> u32 = "atspi_accessible_get_process_id"
+    fn states(node: u64) -> u64 = "atspi_accessible_get_state_set"
+    fn has(states: u64, state: i32) -> i32 = "atspi_state_set_contains"
+    fn editable(node: u64) -> u64 = "atspi_accessible_get_editable_text_iface"
+    fn fill(node: u64, value: std.ffi.CStr, error: u64) -> i32 = "atspi_editable_text_set_text_contents"
+    fn value(node: u64) -> u64 = "atspi_accessible_get_value_iface"
+    fn current(node: u64, error: u64) -> f64 = "atspi_value_get_current_value"
+    fn duplicate(ptr: u64) -> std.Option<std.ffi.CStr> = "g_strdup"
     fn timeout(ms: i32, startup: i32) = "atspi_set_timeout"
     fn desktop(index: i32) -> u64 = "atspi_get_desktop"
     fn count(node: u64, error: u64) -> i32 = "atspi_accessible_get_child_count"
@@ -25,24 +33,53 @@ priv fn take_string(value: std.Option<std.ffi.CStr>) -> str needs { Spi } {
     text
 }
 
-priv fn access(target: str, reading: bool) -> u8 needs { Spi, Posix, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let _previous = Posix.alarm(15)
-    if Spi.init() != 0 { return 1 }
-    scan(target, reading, false, 0)?
+// Return one owned root. Never expand a scoped query to the entire desktop.
+priv fn tree_root(window: str) -> u64 needs { Spi, std.sys.Host } {
+    let root = Spi.desktop(0)
+    if root == 0 || window == "" { return root }
+    defer Spi.unref(root)
+    let windows = clients() ?? { return 0 }
+    let pid: i64 = 0
+    let title = ""
+    for w in windows {
+        if w.mapped && matches(w, window) {
+            if pid != 0 || w.pid <= 0 { return 0 }
+            pid = w.pid
+            title = w.title.clone()
+        }
+    }
+    if pid == 0 { return 0 }
+    let count = Spi.count(root, 0)
+    let i: i32 = 0
+    let selected: u64 = 0
+    while i < count {
+        let app = Spi.child(root, i, 0)
+        i += 1
+        if app == 0 { continue }
+        defer Spi.unref(app)
+        if Spi.pid(app, 0).to_i64() != pid { continue }
+        let n = Spi.count(app, 0)
+        let j: i32 = 0
+        while j < n {
+            let frame = Spi.child(app, j, 0)
+            j += 1
+            if frame == 0 { continue }
+            if take_string(Spi.name(frame, 0)) != title { Spi.unref(frame); continue }
+            if selected != 0 { Spi.unref(frame); Spi.unref(selected); return 0 }
+            selected = frame
+        }
+    }
+    selected
 }
 
 // Search returns 0 for a match, 3 for absence, and 1 for an incomplete tree.
 // Never interpret a failed traversal as proof that something disappeared.
-priv fn scan(target: str, reading: bool, search: bool, deadline: u64) -> u8 needs { Spi, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
-    let root = Spi.desktop(0)
+priv fn scan(target: str, reading: bool, search: bool, deadline: u64, window: str) -> u8 needs { Spi, std.sys.Host } fails { std.sys.IoError } {
+    let root = tree_root(window)
     if root == 0 { return 1 }
     let queue: std.Vec<u64> = [root]
     let at: u64 = 0
-    let selected: u64 = 0
-    defer {
-        for i in at..queue.len() { Spi.unref(queue[i]) }
-        if selected != 0 { Spi.unref(selected) }
-    }
+    defer { for i in at..queue.len() { Spi.unref(queue[i]) } }
     while at < queue.len() {
         if deadline != 0 && std.sys.Clock.now() >= deadline { return 5 }
         let obj = queue[at]
@@ -71,13 +108,6 @@ priv fn scan(target: str, reading: bool, search: bool, deadline: u64) -> u8 need
             if value is .Some(s) { row.push(s) }
             std.sys.Stdio.write_out(std.json.encode(row))?
             std.sys.Stdio.write_out("\n")?
-        } else if label == target && role != "label" {
-            let action = Spi.action(obj)
-            if action != 0 {
-                if Spi.actions(action, 0) <= 0 { Spi.unref(action) }
-                else if selected != 0 { Spi.unref(action); std.sys.Stdio.eprintln("Ambiguous control"); return 2 }
-                else { selected = action }
-            }
         }
         let count = Spi.count(obj, 0)
         if count < 0 && target != "" { return 1 }
@@ -91,11 +121,6 @@ priv fn scan(target: str, reading: bool, search: bool, deadline: u64) -> u8 need
         }
     }
     if search { return 3 }
-    if target != "" {
-        if selected == 0 { std.sys.Stdio.eprintln("No matching control"); return 1 }
-        let pressed = Spi.press(selected, 0, 0)
-        if pressed == 0 { return 1 }
-    }
     0
 }
 

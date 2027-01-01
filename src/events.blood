@@ -49,7 +49,7 @@ priv fn access_wait(c: Condition, deadline: u64) -> u8 needs { std.sys.Host, Spi
         let budget = (deadline - now + 999999) / 1000000
         let ms = if budget > 500 { 500 } else { budget.to_i32() }
         Spi.timeout(ms, ms)
-        let code = scan(c.value, c.kind == "text", true, deadline)?
+        let code = scan(c.value, c.kind == "text", true, deadline, c.window)?
         // Apps disappearing mid-scan can leave defunct nodes until the next
         // bus dispatch. Retry, but never turn a failed scan into absence.
         last = if code == 0 || code == 3 { result(code == 0, c) } else { code }

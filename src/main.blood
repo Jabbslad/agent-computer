@@ -1,6 +1,6 @@
 namespace computer
 
-priv const USAGE: str = "agent-computer doctor|start|stop|status|show|hide|toggle|ask MESSAGE [--wait]\n  [--foreground] windows|monitors|layers|screenshot [--region X,Y,W,H | --window CLASS_OR_ADDRESS | --monitor NAME] [--scale N]\n  expect|wait window|gone|focused|layer|control|text VALUE [--not] [--json] [--timeout 5s (wait only)]\n  launch PROGRAM [ARGS...] | controls | read | press LABEL | watch | focus CLASS_OR_ADDRESS\n  type TEXT | key [MOD+...]KEY | move X Y | click X Y | drag X1 Y1 X2 Y2 | scroll Y\n  Append --window CLASS_OR_ADDRESS to input commands for verified focus and window-local coordinates.\n"
+priv const USAGE: str = "agent-computer doctor|start|stop|status|show|hide|toggle|ask MESSAGE [--wait]\n  [--foreground] windows|monitors|layers|screenshot [--region X,Y,W,H | --window CLASS_OR_ADDRESS | --monitor NAME] [--scale N]\n  expect|wait window|gone|focused|layer|control|text VALUE [--not] [--json] [--timeout 5s (wait only)]\n  launch PROGRAM [ARGS...] | watch | focus CLASS_OR_ADDRESS\n  snapshot [--interactive] [--role ROLE] [--find TEXT] [--diff] [--json] [--window TARGET]\n  controls | read | press NAME_OR_ID | fill NAME_OR_ID TEXT | clear NAME_OR_ID [--window TARGET]\n  type TEXT | key [MOD+...]KEY | move X Y | click X Y | drag X1 Y1 X2 Y2 | scroll Y\n  Append --window CLASS_OR_ADDRESS to input commands for verified focus and window-local coordinates.\n"
 
 priv fn run(argv: std.Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command(argv)
@@ -23,7 +23,7 @@ priv fn inspect(verb: str) -> bool {
 }
 
 pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, std.os.Errno } {
-    provide { std.sys.Host, Spi, Events, Posix, std.mem.Arena } {
+    provide { std.sys.Host, Spi, Events, Posix, std.mem.Arena, std.Unsafe } {
         let _mask = Posix.umask(0o077)
         if TOOL_PATH != "" {
             let path = std.os.env("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
@@ -81,20 +81,24 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.
         if verb == "screenshot" { return screenshot(dir, args, i + 1)? }
         if inspect(verb) && n == 0 { return run(["hyprctl", "-j", if verb == "windows" { "clients" } else { verb }])? }
         if verb == "focus" || input_count(verb) != 0 { return interact(args)? }
-        if verb == "press" && args[1] != "" { return access(args[1], false)? }
-        if verb == "controls" || verb == "read" { return access("", verb == "read")? }
+        if semantic_command(verb) { return semantic(args, dir)? }
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
 }
 
+priv fn semantic_command(verb: str) -> bool {
+    verb == "snapshot" || verb == "press" || verb == "fill" || verb == "clear" || verb == "controls" || verb == "read"
+}
+
 priv fn valid_command(verb: str, n: u64, args: std.Vec<str>) -> bool {
     if verb == "launch" { return n > 0 }
     if verb == "screenshot" { return true }
-    if verb == "focus" || verb == "press" { return n == 1 && args[1] != "" }
+    if semantic_command(verb) { return true }
+    if verb == "focus" { return n == 1 && args[1] != "" }
     let count = input_count(verb)
     if count != 0 { return n == count || (n == count + 2 && args[n - 1] == "--window" && args[n] != "") }
-    n == 0 && (inspect(verb) || verb == "watch" || verb == "controls" || verb == "read")
+    n == 0 && (inspect(verb) || verb == "watch")
 }
 
 test "foreground permits inspection only" {

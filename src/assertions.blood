@@ -5,6 +5,7 @@ priv struct Condition {
     value: str
     negative: bool
     timeout_ms: u64
+    window: str = ""
 }
 
 priv fn duration_ms(s: str) -> u64 {
@@ -21,6 +22,7 @@ priv fn condition(args: std.Vec<str>) -> std.Option<Condition> {
     if args.len() < 3 || args[2].is_empty() || args[2].starts_with("--") { return .None }
     let kind = args[1].clone()
     if kind != "window" && kind != "gone" && kind != "focused" && kind != "layer" && kind != "text" && kind != "control" { return .None }
+    let window = ""
     let negative = kind == "gone"
     let timeout: u64 = 0
     let json = false
@@ -28,6 +30,11 @@ priv fn condition(args: std.Vec<str>) -> std.Option<Condition> {
     while i < args.len() {
         if args[i] == "--not" && !negative { negative = true }
         else if args[i] == "--json" && !json { json = true }
+        else if args[i] == "--window" && window == "" && (kind == "control" || kind == "text") && i + 1 < args.len() {
+            i += 1
+            window = args[i].clone()
+            if window.is_empty() || window.starts_with("--") { return .None }
+        }
         else if args[i] == "--timeout" && args[0] == "wait" && timeout == 0 && i + 1 < args.len() {
             i += 1
             timeout = duration_ms(args[i])
@@ -36,7 +43,7 @@ priv fn condition(args: std.Vec<str>) -> std.Option<Condition> {
         i += 1
     }
     if args[0] == "wait" && timeout == 0 { timeout = 5000 }
-    .Some(Condition { kind: if kind == "gone" { "window" } else { kind }, value: args[2].clone(), negative, timeout_ms: timeout })
+    .Some(Condition { kind: if kind == "gone" { "window" } else { kind }, value: args[2].clone(), negative, timeout_ms: timeout, window })
 }
 
 priv fn present(kind: str, name: str, raw: str) -> bool fails { std.json.Bad } {

@@ -1,0 +1,219 @@
+namespace computer
+
+@derive(std.Json, std.Eq)
+priv struct Control {
+    id: u64 = 0
+    identity: str
+    role: str
+    name: str
+    states: std.Vec<str>
+    interactive: bool
+}
+
+@derive(std.Json)
+priv struct Snapshot { next: u64 = 1, scope: str = "", items: std.Vec<Control> = [] }
+
+priv struct Filter { window: str = "", role: str = "", find: str = "", interactive: bool = false, diff: bool = false, json: bool = false }
+
+priv fn filters(args: std.Vec<str>, first: u64) -> std.Option<Filter> {
+    let f = Filter {}
+    let i = first
+    while i < args.len() {
+        let key = args[i].clone()
+        i += 1
+        if key == "--window" && f.window == "" && i < args.len() && args[i] != "" { f.window = args[i].clone(); i += 1; continue }
+        if args[0] != "snapshot" { return .None }
+        if key == "--interactive" { f.interactive = true }
+        else if key == "--json" { f.json = true }
+        else if key == "--diff" { f.diff = true }
+        else if key == "--role" && i < args.len() { f.role = args[i].clone(); i += 1 }
+        else if key == "--find" && i < args.len() { f.find = args[i].clone(); i += 1 }
+        else { return .None }
+    }
+    .Some(f)
+}
+
+// AtspiObject's public 64-bit ABI: GObject (3 words), app, D-Bus path.
+// Copy the borrowed path while the accessible is retained. Never use BFS indices.
+priv fn identity(node: u64) -> str needs { Spi, std.Unsafe } {
+    let path = std.ffi.Ptr.from_raw<u64>(node).read_at(4)
+    if path == 0 { return "" }
+    let name = take_string(Spi.duplicate(path))
+    let pid = Spi.pid(node, 0)
+    if pid == 0 || !name.starts_with("/") { return "" }
+    "$pid:$name"
+}
+
+priv fn describe(node: u64, role: str, name: str) -> Control needs { Spi, std.Unsafe } {
+    let flags = Spi.states(node)
+    let states: std.Vec<str> = []
+    let interactive = false
+    if flags != 0 {
+        defer Spi.unref(flags)
+        if Spi.has(flags, 7) != 0 { states.push("editable"); interactive = true }
+        if Spi.has(flags, 11) != 0 { interactive = true }
+        if Spi.has(flags, 12) != 0 { states.push("focused") }
+        if Spi.has(flags, 4) != 0 { states.push("checked") }
+        else if Spi.has(flags, 41) != 0 || role == "check box" || role == "switch" { states.push("unchecked") }
+        if Spi.has(flags, 23) != 0 { states.push("selected") }
+        if Spi.has(flags, 10) != 0 { states.push("expanded") }
+        else if Spi.has(flags, 9) != 0 || Spi.has(flags, 5) != 0 { states.push("collapsed") }
+        // GTK4 exposes SENSITIVE without ENABLED for actionable widgets.
+        if (Spi.has(flags, 8) == 0 && Spi.has(flags, 24) == 0) || Spi.has(flags, 6) != 0 { states.push("disabled") }
+    } else { states.push("disabled") }
+    let action = Spi.action(node)
+    if action != 0 {
+        if role != "label" && Spi.actions(action, 0) > 0 { interactive = true }
+        Spi.unref(action)
+    }
+    let value = Spi.value(node)
+    if value != 0 {
+        states.push("${Spi.current(value, 0)}")
+        Spi.unref(value)
+    }
+    Control { identity: identity(node), role: role.clone(), name: name.clone(), states, interactive }
+}
+
+priv fn shown(row: Control, f: Filter) -> bool {
+    if f.interactive && !row.interactive { return false }
+    if f.role != "" && !std.text.eq_ignore_ascii_case(row.role, f.role) { return false }
+    f.find == "" || std.text.ascii_lower_str(row.name).contains(std.text.ascii_lower_str(f.find))
+}
+
+priv fn same(a: Control, b: Control) -> bool {
+    a.identity != "" && a.identity == b.identity && a.role == b.role && a.name == b.name
+}
+
+priv fn emit_control(row: Control, change: str, json: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if json {
+        std.sys.Stdio.write_out("{\"change\":${std.json.encode(change)},\"control\":${std.json.encode(row)}}\n")?
+    } else {
+        let name = std.json.encode(row.name)
+        let states = std.text.join(row.states, " ")
+        std.sys.Stdio.write_out("$change[${row.id}] ${row.role} $name $states\n")?
+    }
+}
+
+priv fn publish(mut fresh: Snapshot, old: Snapshot, f: Filter, file: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let previous: std.Map<str, Control> = std.Map.new()
+    if old.scope == fresh.scope {
+        for row in old.items { previous.insert(row.identity.clone(), row.clone()) }
+    }
+    for i in 0..fresh.items.len() {
+        let row = fresh.items[i].clone()
+        if previous.get_view(row.identity) is .Some(prev) && same(prev, row) {
+            fresh.items[i].id = prev.id
+        } else {
+            fresh.items[i].id = fresh.next
+            fresh.next += 1
+        }
+    }
+    std.sys.Fs.write_atomic(file, std.json.encode(fresh))?
+    let current: std.Map<str, Control> = std.Map.new()
+    for row in fresh.items {
+        current.insert(row.identity.clone(), row.clone())
+        if !shown(row, f) { continue }
+        if f.diff && previous.get_view(row.identity) is .Some(prev) && prev == row { continue }
+        emit_control(row, if f.diff { "+ " } else { "" }, f.json)?
+    }
+    if f.diff && old.scope == fresh.scope {
+        for row in old.items {
+            if current.get_view(row.identity) is .Some(now) && now == row { continue }
+            if shown(row, f) { emit_control(row, "- ", f.json)? }
+        }
+    }
+}
+
+priv fn activate(node: u64, verb: str, value: str) -> u8 needs { Spi, std.mem.Arena, std.sys.Stdio } fails { std.Malformed } {
+    if verb == "press" {
+        let action = Spi.action(node)
+        if action == 0 { return 7 }
+        defer Spi.unref(action)
+        return if Spi.press(action, 0, 0) != 0 { 0 } else { 1 }
+    }
+    let edit = Spi.editable(node)
+    if edit == 0 { return 7 }
+    defer Spi.unref(edit)
+    let text = Spi.text_iface(node)
+    if text == 0 { return 7 }
+    defer Spi.unref(text)
+    if Spi.fill(edit, std.ffi.CStr.from_str(value)?, 0) == 0 { return 1 }
+    let raw = Spi.text(text, 0, -1, 0)
+    if raw is .None || take_string(raw) != value { std.sys.Stdio.eprintln("Field verification failed"); return 1 }
+    0
+}
+
+priv fn semantic(args: std.Vec<str>, dir: str) -> u8 needs { std.sys.Host, Spi, Posix, std.Unsafe, std.mem.Arena } fails { std.sys.IoError, std.Malformed } {
+    let verb = args[0].clone()
+    let first: u64 = if verb == "fill" { 3 } else if verb == "clear" || verb == "press" { 2 } else { 1 }
+    if args.len() < first { return 2 }
+    let .Some(f) = filters(args, first) else { return 2 }
+    let _previous = Posix.alarm(15)
+    if Spi.init() != 0 { return 1 }
+    if verb == "read" || verb == "controls" { return scan("", verb == "read", false, 0, f.window)? }
+    let target = if first > 1 { args[1].clone() } else { "" }
+    if first > 1 && target == "" { return 2 }
+    let file = "$dir/snapshot.json"
+    let lock = std.sys.Fs.lock_path("$dir/snapshot.lock")?
+    defer std.sys.Fs.Lock.release(move lock)
+    let raw = std.sys.Fs.read_text(file) ?? ""
+    let old: Snapshot = std.json.decode(raw) ?? Snapshot {}
+    let scope = if digits(target) && f.window == "" { old.scope.clone() } else { f.window.clone() }
+    let root = tree_root(scope)
+    if root == 0 { std.sys.Stdio.eprintln("No unique accessible window"); return 3 }
+    let queue: std.Vec<u64> = [root]
+    defer { for j in 0..queue.len() { Spi.unref(queue[j]) } }
+    let fresh = Snapshot { scope, next: old.next }
+    let number = std.num.parse_u64(target) ?? 0
+    let selected: u64 = 0
+    let at: u64 = 0
+    while at < queue.len() {
+        let obj = queue[at]
+        at += 1
+        let name = take_string(Spi.name(obj, 0))
+        let role = take_string(Spi.role(obj, 0))
+        if role == "invalid" || role == "" { return 1 }
+        if role != "password text" && role != "desktop frame" && (target == "" || digits(target) || name == target) {
+            let row = describe(obj, role, name)
+            if verb == "snapshot" {
+                if row.interactive || name != "" { fresh.items.push(row) }
+            } else {
+                let matched = !digits(target)
+                if !matched && old.scope == fresh.scope {
+                    for prev in old.items {
+                        if prev.id == number && same(prev, row) { matched = true; break }
+                    }
+                }
+                let eligible = if verb == "press" { row.interactive && role != "label" } else { row.states.contains("editable") }
+                if matched && eligible {
+                    if row.states.contains("disabled") { std.sys.Stdio.eprintln("Disabled control"); return 1 }
+                    if selected != 0 { std.sys.Stdio.eprintln("Ambiguous control"); return 4 }
+                    selected = obj
+                }
+            }
+        }
+        let n = Spi.count(obj, 0)
+        if n < 0 || n.to_u64() + queue.len() > 1024 { return 1 }
+        let k: i32 = 0
+        while k < n {
+            let child = Spi.child(obj, k, 0)
+            if child == 0 { return 1 }
+            queue.push(child)
+            k += 1
+        }
+    }
+    if verb == "snapshot" { publish(mut fresh, old, f, file)?; return 0 }
+    if selected == 0 { std.sys.Stdio.eprintln("Missing or stale control; take a new snapshot"); return 3 }
+    activate(selected, verb, if verb == "fill" { args[2].clone() } else { "" })?
+}
+
+test "control identity rejects replacement and relabelling" {
+    let a = Control { identity: "1:/button", role: "button", name: "Save", states: [], interactive: true }
+    let b = a.clone()
+    b.identity = "2:/button"
+    assert !same(a, b)
+    b.identity = a.identity.clone()
+    b.name = "Delete"
+    assert !same(a, b)
+    assert shown(a, Filter { find: "sav", role: "button" })
+}

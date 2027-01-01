@@ -18,6 +18,7 @@ priv struct Monitor {
 @derive(std.Json)
 priv struct Window {
     class: str
+    title: str = ""
     address: str = ""
     pid: i64 = 0
     visible: bool = true
