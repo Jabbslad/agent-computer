@@ -1,0 +1,82 @@
+namespace computer
+
+@derive(std.Json)
+priv struct Workspace { id: i64 = 0, name: str = "" }
+
+@derive(std.Json)
+priv struct Monitor { name: str, activeWorkspace: Workspace, specialWorkspace: Workspace }
+
+@derive(std.Json)
+priv struct Window {
+    class: str
+    mapped: bool
+    hidden: bool
+    workspace: Workspace
+    at: std.Vec<i64>
+    size: std.Vec<i64>
+}
+
+@derive(std.Json, Copy)
+priv struct Point { x: i64, y: i64 }
+
+priv fn watch(path: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let fd = std.sys.Unix.connect(path)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut bytes, 8192)? != 0 {
+        std.sys.Stdio.write_out(bytes.view_of())?
+        bytes.clear()
+    }
+    0
+}
+
+priv fn monitors() -> std.Vec<Monitor> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    std.json.decode(capture(["hyprctl", "-j", "monitors"])?)?
+}
+
+priv fn workspace(verb: str) -> u8 needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    let shown = false
+    for screen in monitors()? {
+        if screen.specialWorkspace.name == "special:agent" { shown = true }
+    }
+    if (verb == "show" && shown) || (verb == "hide" && !shown) { return 0 }
+    run(["hyprctl", "dispatch", "hl.dsp.workspace.toggle_special(\"agent\")"])?
+}
+
+priv fn cursor() -> Point needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    std.json.decode(capture(["hyprctl", "-j", "cursorpos"])?)?
+}
+
+priv fn click(x: i64, y: i64) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    let before = cursor()?
+    if run(["wlrctl", "pointer", "move", "${x - before.x}", "${y - before.y}"])? != 0 { return 1 }
+    let after = cursor()?
+    if after.x != x || after.y != y {
+        std.sys.Stdio.eprintln("Pointer missed target; not clicking")
+        return 1
+    }
+    run(["wlrctl", "pointer", "click"])?
+}
+
+// A crop of visible pixels, not a capture of a hidden or obscured surface.
+priv fn window_box(name: str, windows: std.Vec<Window>, screens: std.Vec<Monitor>) -> str {
+    let box = ""
+    for w in windows {
+        if !w.mapped || w.hidden || w.class != name { continue }
+        for screen in screens {
+            if w.workspace.id == screen.activeWorkspace.id || (screen.specialWorkspace.id != 0 && w.workspace.id == screen.specialWorkspace.id) {
+                if box != "" || w.at.len() != 2 || w.size.len() != 2 || w.size[0] <= 0 || w.size[1] <= 0 { return "" }
+                box = "${w.at[0]},${w.at[1]} ${w.size[0]}x${w.size[1]}"
+                break
+            }
+        }
+    }
+    box
+}
+
+test "Hyprland JSON accepts extra fields and an empty special workspace" {
+    let screens: std.Vec<Monitor> = std.json.decode("[{\"id\":0,\"name\":\"WAYLAND-1\",\"activeWorkspace\":{\"id\":1},\"specialWorkspace\":{\"name\":\"\"}}]")?
+    let w = Window { class: "test", mapped: true, hidden: false, workspace: Workspace { id: 1 }, at: [-30, 10], size: [40, 50] }
+    assert window_box("test", [w.clone()], screens) == "-30,10 40x50"
+    assert window_box("test", [w.clone(), w], screens) == ""
+}

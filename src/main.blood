@@ -1,0 +1,109 @@
+namespace computer
+
+priv const USAGE: str = "agent-computer doctor|start|stop|status|show|hide|toggle|ask MESSAGE [--wait]\n  [--foreground] windows|monitors|layers|screenshot [--region X,Y,W,H | --window CLASS | --monitor NAME] [--scale N]\n  launch PROGRAM [ARGS...] | controls | read | press LABEL | type TEXT | key KEY | click X Y | scroll Y | watch\n"
+
+priv fn run(argv: std.Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let result = std.sys.Process.run_status(cmd)?
+    if result.status is .Code(code) { return code }
+    1
+}
+
+priv fn capture(argv: std.Vec<str>) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    cmd.stderr = .Inherit
+    std.sys.Process.run(cmd)?.stdout.trim()
+}
+
+priv fn inspect(verb: str) -> bool {
+    verb == "windows" || verb == "layers" || verb == "monitors" || verb == "screenshot"
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, std.os.Errno } {
+    provide { std.sys.Host, Spi, Posix, std.mem.Arena } {
+        let _mask = Posix.umask(0o077)
+        if TOOL_PATH != "" {
+            let path = std.os.env("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+            set_var(c"PATH", "$TOOL_PATH:$path")?
+        }
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "--help" {
+            std.sys.Stdio.write_out(USAGE)?
+            return 0
+        }
+        let host = args[0] == "--foreground"
+        let i: u64 = if host { 1 } else { 0 }
+        if i >= args.len() || (host && !inspect(args[i])) {
+            std.sys.Stdio.eprintln("--foreground permits inspection only")
+            return 2
+        }
+        let verb = args[i].clone()
+        let n = args.len() - i - 1
+        if verb == "doctor" && n == 0 { return doctor()? }
+        if n == 0 && (verb == "start" || verb == "stop" || verb == "status") {
+            return run(["systemctl", "--user", "--no-pager", verb, "agent-computer.service"])?
+        }
+        if n == 0 && (verb == "show" || verb == "hide" || verb == "toggle") {
+            if verb != "hide" && start()? != 0 { return 1 }
+            return workspace(verb)?
+        }
+        if verb == "ask" && n == 1 {
+            return run(["notify-send", "--", "Agent needs help (Super + U)", args[1].clone()])?
+        }
+        if verb == "ask" && n == 2 && args[2] == "--wait" {
+            let cmd = std.sys.argv_command(["notify-send", "--wait", "--urgency=critical", "--action=done=Done", "--", "Agent needs help (Super + U)", args[1].clone()])
+            cmd.stdout = .Capture
+            cmd.stderr = .Inherit
+            cmd.timeout_ns = 300000000000
+            let reply = std.sys.Process.run_status(cmd)?
+            if reply.stdout.trim() == "done" { return 0 }
+            std.sys.Stdio.eprintln("No confirmation received")
+            return 1
+        }
+        if verb == "--serve" && n == 0 { return serve()? }
+        if verb == "--desktop" && n == 0 { return desktop()? }
+        let runtime = std.os.env("XDG_RUNTIME_DIR") ?? ""
+        if !runtime.starts_with("/") { return 1 }
+        let dir = if host { runtime.clone() } else { "$runtime/ac" }
+        if !host {
+            if verb == "--ready" { return ready(dir)? }
+            if !valid_command(verb, n) { std.sys.Stdio.eprintln(USAGE); return 2 }
+            if start()? != 0 { return 1 }
+            let .Some(session) = load_session(dir)? else { std.sys.Stdio.eprintln("No valid private desktop"); return 1 }
+            if verb == "launch" { return launch(session, args)? }
+            enter(session)?
+            if verb == "watch" { return watch("$dir/hypr/${session.instance}/.socket2.sock")? }
+        }
+        if verb == "screenshot" { return screenshot(dir, args, i + 1)? }
+        if inspect(verb) && n == 0 { return run(["hyprctl", "-j", if verb == "windows" { "clients" } else { verb }])? }
+        if verb == "type" || verb == "key" { return run(["wtype", if verb == "key" { "-k" } else { "--" }, args[1].clone()])? }
+        if verb == "scroll" { return run(["wlrctl", "pointer", "scroll", args[1].clone(), "0"])? }
+        if verb == "click" {
+            let x = std.num.parse_i64(args[1]) ?? -1
+            let y = std.num.parse_i64(args[2]) ?? -1
+            if x < 0 || y < 0 || x > 2147483647 || y > 2147483647 { return 2 }
+            return click(x, y)?
+        }
+        if verb == "press" && args[1] != "" { return access(args[1], false)? }
+        if verb == "controls" || verb == "read" { return access("", verb == "read")? }
+        std.sys.Stdio.eprintln(USAGE)
+        return 2
+    }
+}
+
+priv fn valid_command(verb: str, n: u64) -> bool {
+    if verb == "launch" { return n > 0 }
+    if verb == "screenshot" { return true }
+    if verb == "click" { return n == 2 }
+    if verb == "type" || verb == "key" || verb == "scroll" || verb == "press" { return n == 1 }
+    n == 0 && (inspect(verb) || verb == "watch" || verb == "controls" || verb == "read")
+}
+
+test "foreground permits inspection only" {
+    assert inspect("screenshot")
+    assert !inspect("click")
+    assert !inspect("launch")
+}

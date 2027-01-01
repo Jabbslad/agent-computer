@@ -1,0 +1,84 @@
+namespace computer
+
+priv fn digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if !std.text.is_ascii_digit(s.byte(i)) { return false }
+    }
+    !s.is_empty()
+}
+
+priv fn scale(s: str) -> bool {
+    if s == "1" || s == "2" { return true }
+    let parts = s.split(".")
+    if parts.len() != 2 || !digits(parts[1]) { return false }
+    let zero = parts[1].replace("0", "").is_empty()
+    if parts[0] == "0" { return !zero }
+    (parts[0] == "1" || parts[0] == "2") && zero
+}
+
+priv fn crop(value: str) -> str {
+    let v = value.split(",")
+    if v.len() != 4 { return "" }
+    for i in 0..4 {
+        if i < 2 && v[i].starts_with("-") {
+            if !digits(v[i].strip_prefix("-") ?? "") { return "" }
+        } else if !digits(v[i]) || (i >= 2 && v[i].starts_with("0")) { return "" }
+    }
+    "${v[0]},${v[1]} ${v[2]}x${v[3]}"
+}
+
+priv fn screenshot(dir: str, args: std.Vec<str>, first: u64) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    let cmd: std.Vec<str> = ["grim"]
+    let target = false
+    let scaled = false
+    let i = first
+    while i < args.len() {
+        if i + 1 >= args.len() || args[i + 1].is_empty() { return 2 }
+        let option = args[i].clone()
+        let value = args[i + 1].clone()
+        i += 2
+        if option == "--scale" {
+            if scaled || !scale(value) { return 2 }
+            scaled = true
+            cmd.push("-s")
+            cmd.push(value)
+            continue
+        }
+        if target { return 2 }
+        target = true
+        if option == "--monitor" {
+            cmd.push("-o")
+            cmd.push(value)
+        } else if option == "--region" {
+            let box = crop(value)
+            if box.is_empty() { return 2 }
+            cmd.push("-g")
+            cmd.push(box)
+        } else if option == "--window" {
+            let clients: std.Vec<Window> = std.json.decode(capture(["hyprctl", "-j", "clients"])?)?
+            let box = window_box(value, clients, monitors()?)
+            if box.is_empty() {
+                std.sys.Stdio.eprintln("Expected one visible window of that class")
+                return 1
+            }
+            cmd.push("-g")
+            cmd.push(box)
+        } else { return 2 }
+    }
+    let (pid, nonce) = std.sys.Fs.temp_seed("agent-shot")
+    let file = "$dir/agent-shot-$pid-$nonce.png"
+    let fd = std.sys.Fs.open(file, .CreateNew)?
+    std.sys.Fs.close_quiet(move fd)
+    cmd.push(file.clone())
+    let status = run(cmd) ?? 1
+    if status != 0 { std.sys.Fs.remove(file)?; return status }
+    std.sys.Stdio.write_out("$file\n")?
+    0
+}
+
+test "capture arguments" {
+    assert crop("-20,0,400,220") == "-20,0 400x220"
+    assert crop("1,2,0,4") == ""
+    assert crop("1,2,3,4,5") == ""
+    assert scale("0.5") && scale("2.0") && !scale("0.0") && !scale("3")
+}

@@ -1,0 +1,62 @@
+namespace computer
+
+// Packagers can prepend private tool and service directories at build time.
+priv const TOOL_PATH: str = ""
+priv const SPI_DATA: str = ""
+
+priv fn desktop_config() -> str needs { std.sys.Process } fails { std.sys.IoError } {
+    let bin = std.path.parent(std.sys.Process.self_path()?) ?? "."
+    "$bin/../share/agent-computer/desktop.lua"
+}
+
+priv fn registry_program() -> str needs { std.sys.Env, std.sys.Fs } {
+    for name in ["at-spi2-registryd", "/usr/libexec/at-spi2-registryd", "/usr/lib/at-spi2-core/at-spi2-registryd", "/usr/lib/at-spi2-registryd"] {
+        if std.sys.which(name, .BinaryOnly) is .Some(path) { return path }
+    }
+    ""
+}
+
+@derive(std.Json)
+priv struct Version { version: str }
+
+priv fn compatible(version: str) -> bool {
+    let parts = version.split(".")
+    if parts.len() < 2 || !digits(parts[0]) || !digits(parts[1]) { return false }
+    (std.num.parse_u64(parts[0]) ?? 0) > 0 || (std.num.parse_u64(parts[1]) ?? 0) >= 57
+}
+
+// No startup, screen capture, user data or changes to the host session.
+priv fn doctor() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let ok = true
+    for name in ["Hyprland", "hyprctl", "systemctl", "systemd-run", "dbus-run-session", "dbus-update-activation-environment", "grim", "wtype", "wlrctl", "notify-send"] {
+        if std.sys.which(name, .AllowScripts) is .None {
+            std.sys.Stdio.eprintln("Missing executable: $name")
+            ok = false
+        }
+    }
+    if registry_program() == "" { std.sys.Stdio.eprintln("Missing at-spi2-registryd"); ok = false }
+    let config = desktop_config()?
+    if !(std.sys.Fs.exists(config) ?? false) { std.sys.Stdio.eprintln("Missing $config"); ok = false }
+    let dir = std.os.env("XDG_RUNTIME_DIR") ?? ""
+    let display = std.os.env("WAYLAND_DISPLAY") ?? ""
+    if dir == "" || display.contains("/") || !socket("$dir/$display") {
+        std.sys.Stdio.eprintln("Expected a Wayland socket under XDG_RUNTIME_DIR")
+        ok = false
+    }
+    let raw = capture(["hyprctl", "-j", "version"]) ?? ""
+    let host: Version = std.json.decode(raw) ?? Version { version: "unknown" }
+    if !compatible(host.version) {
+        std.sys.Stdio.eprintln("Expected a running Hyprland >= 0.57; detected ${host.version}")
+        ok = false
+    }
+    let unit = capture(["systemctl", "--user", "show", "agent-computer.service", "-p", "LoadState", "--value"]) ?? ""
+    if unit != "loaded" { std.sys.Stdio.eprintln("User unit agent-computer.service is not loaded"); ok = false }
+    if !ok { return 1 }
+    std.sys.Stdio.write_out("Hyprland ${host.version}: tools, display and user unit found. Run 'agent-computer monitors' to test startup.\n")?
+    0
+}
+
+test "require Lua-capable Hyprland" {
+    assert compatible("0.57.2") && compatible("1.0.0")
+    assert !compatible("0.56.1") && !compatible("unknown")
+}

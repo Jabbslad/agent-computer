@@ -1,0 +1,131 @@
+namespace computer
+
+priv extern service Posix {
+    fn set(name: std.ffi.CStr, value: std.ffi.CStr, replace: i32) -> i32 fails { std.os.Errno } = "setenv"
+    fn unset(name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unsetenv"
+    fn umask(mask: u32) -> u32 = "umask"
+    fn alarm(seconds: u32) -> u32 = "alarm"
+}
+
+priv fn set_var(key: std.ffi.CStr, value: str) needs { Posix, std.mem.Arena } fails { std.Malformed, std.os.Errno } {
+    let _rc = Posix.set(key, std.ffi.CStr.from_str(value)?, 1)?
+}
+
+priv fn clear_display() needs { Posix } fails { std.os.Errno } {
+    let _display = Posix.unset(c"DISPLAY")?
+    let _socket = Posix.unset(c"WAYLAND_SOCKET")?
+    let _notify = Posix.unset(c"NOTIFY_SOCKET")?
+    let _access = Posix.unset(c"AT_SPI_BUS_ADDRESS")?
+    let _key = Posix.unset(c"EXA_API_KEY")?
+}
+
+priv fn start() -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    run(["systemctl", "--user", "start", "agent-computer.service"])?
+}
+
+// The parent Wayland socket is absolute because the child has its own runtime directory.
+priv fn serve() -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let runtime = std.os.env("XDG_RUNTIME_DIR") ?? ""
+    let dir = std.os.env("RUNTIME_DIRECTORY") ?? ""
+    let display = std.os.env("WAYLAND_DISPLAY") ?? ""
+    if !runtime.starts_with("/") || dir != "$runtime/ac" || display.contains("/") || !socket("$runtime/$display") { return 1 }
+    clear_display()?
+    let _instance = Posix.unset(c"HYPRLAND_INSTANCE_SIGNATURE")?
+    let _bus = Posix.unset(c"DBUS_SESSION_BUS_ADDRESS")?
+    set_var(c"WAYLAND_DISPLAY", "$runtime/$display")?
+    set_var(c"XDG_RUNTIME_DIR", dir)?
+    if SPI_DATA != "" {
+        let data = std.os.env("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
+        set_var(c"XDG_DATA_DIRS", "$SPI_DATA:$data")?
+    }
+    run(["dbus-run-session", "--", std.sys.Process.self_path()?, "--desktop"])?
+}
+
+priv fn desktop() -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let dir = std.os.env("XDG_RUNTIME_DIR") ?? ""
+    let parent = std.os.env("WAYLAND_DISPLAY") ?? ""
+    if !dir.ends_with("/ac") || dir != (std.os.env("RUNTIME_DIRECTORY") ?? "") || !parent.starts_with("/") { return 1 }
+    // No systemd activation on this private accessibility bus.
+    let _display = Posix.unset(c"WAYLAND_DISPLAY")?
+    let registry_path = registry_program()
+    if registry_path.is_empty() { std.sys.Stdio.eprintln("Missing at-spi2-registryd"); return 1 }
+    let registry = std.sys.spawn_io(std.sys.command(registry_path), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true
+    })?
+    defer std.sys.IoChild.abort(move registry)
+    set_var(c"WAYLAND_DISPLAY", parent)?
+    run(["Hyprland", "-c", desktop_config()?])?
+}
+
+priv struct Session { dir: str, display: str, instance: str, bus: str }
+
+priv fn socket(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? { return false }
+    (stat.mode & 0xf000) == 0xc000
+}
+
+priv fn valid_instance(id: str) -> bool {
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alnum(b) && b != 45 && b != 95 { return false }
+    }
+    !id.is_empty()
+}
+
+priv fn load_session(dir: str) -> std.Option<Session> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
+    let fields = std.sys.Fs.read_text("$dir/session")?.lines()
+    if fields.len() != 3 { return .None }
+    let display = fields[0].clone()
+    let instance = fields[1].clone()
+    let bus = fields[2].clone()
+    if !digits(display.strip_prefix("wayland-") ?? "") || !valid_instance(instance) { return .None }
+    if !bus.starts_with("unix:") || bus == (std.os.env("DBUS_SESSION_BUS_ADDRESS") ?? "") { return .None }
+    if !socket("$dir/$display") || !socket("$dir/hypr/$instance/.socket.sock") { return .None }
+    .Some(Session { dir: dir.clone(), display, instance, bus })
+}
+
+priv fn enter(s: Session) needs { Posix, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
+    clear_display()?
+    set_var(c"XDG_RUNTIME_DIR", s.dir)?
+    set_var(c"WAYLAND_DISPLAY", s.display)?
+    set_var(c"HYPRLAND_INSTANCE_SIGNATURE", s.instance)?
+    set_var(c"DBUS_SESSION_BUS_ADDRESS", s.bus)?
+}
+
+priv fn ready(dir: str) -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, std.os.Errno } {
+    for _i in 0..100 {
+        if std.sys.Fs.exists("$dir/session")? { break }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let .Some(s) = load_session(dir)? else { return 1 }
+    enter(s)?
+    for monitor in monitors()? {
+        if monitor.name != "FALLBACK" {
+            return run(["dbus-update-activation-environment", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "XDG_RUNTIME_DIR"])?
+        }
+    }
+    1
+}
+
+// Start applications from the user manager, not the agent's credential-bearing environment.
+priv fn launch(s: Session, args: std.Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let .Some(program) = std.sys.which(args[1], .AllowScripts) else {
+        std.sys.Stdio.eprintln("Program not found: ${args[1]}")
+        return 1
+    }
+    let cmd: std.Vec<str> = ["systemd-run", "--user", "--collect", "--quiet", "--service-type=exec", "--same-dir",
+        "--property=BindsTo=agent-computer.service", "--property=After=agent-computer.service",
+        "--property=UnsetEnvironment=DISPLAY WAYLAND_SOCKET AT_SPI_BUS_ADDRESS EXA_API_KEY NO_AT_BRIDGE",
+        "--setenv=GTK_A11Y=atspi", "--setenv=QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1",
+        "--setenv=XDG_RUNTIME_DIR=${s.dir}", "--setenv=WAYLAND_DISPLAY=${s.display}",
+        "--setenv=HYPRLAND_INSTANCE_SIGNATURE=${s.instance}", "--setenv=DBUS_SESSION_BUS_ADDRESS=${s.bus}",
+        "--expand-environment=no", "--", program]
+    for i in 2..args.len() { cmd.push(args[i].clone()) }
+    run(cmd)?
+}
+
+test "reject paths in compositor instance names" {
+    assert valid_instance("abc_123-4")
+    assert !valid_instance("../host")
+    assert !valid_instance("")
+}
