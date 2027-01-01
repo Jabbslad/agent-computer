@@ -114,6 +114,12 @@ With `--window`, coordinates are logical pixels from the top left of the window.
 
 Targeted input rechecks focus, PID and geometry before sending input. It conservatively refuses overlay layers and ambiguous pointer hits, including overlapping windows. This is not atomic: focus can still change during input. Inspect the result before continuing. Foreground input remains disabled.
 
+## Browser profiles (0.6)
+
+`agent-computer browser [--firefox] [--temporary] [URL]` launches a browser installed on PATH. Defaults to Chromium or Chrome and `about:blank`. Only HTTP(S) URLs and `about:blank` are accepted. Never supply private tokens in the URL. Firefox uses `--no-remote`; Chromium uses a dedicated `--user-data-dir`. Both use separate HOME and XDG directories, the nested display, and a private D-Bus session without keyring activation. This is not a filesystem sandbox. Browser desktop integrations may be unavailable. Don't store real passwords in these profiles.
+
+Each engine has one persistent profile under `$XDG_DATA_HOME/agent-computer` (default `~/.local/share/agent-computer`) and one optional temporary profile owned by a transient systemd unit. Reopening a running profile is refused. `browser --temporary --stop` stops the temporary instance and removes its data; omit `--temporary` for the persistent instance. `browser --reset` moves an inactive persistent profile to a backup and prints its path. Use `--firefox` consistently for Firefox. Check `windows` after launch; success indicates process startup, not page readiness.
+
 ## Native desktop I/O (0.5)
 
 The CLI queries Hyprland over its Unix socket. Input uses the Wayland virtual keyboard and virtual pointer protocols. On the default nested display, captures use `zwlr_screencopy_manager_v1`, shared memory and libpng. Foreground, multiple or scaled outputs, and unsupported formats use `grim`. Window capture is still a crop, not an unobscured surface export. The native protocol and ABI code targets little-endian 64-bit Linux. `systemctl` still handles on-demand startup and `notify-send` handles human assistance.
