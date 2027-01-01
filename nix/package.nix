@@ -49,7 +49,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "agent-computer";
-  version = "1.0.0";
+  version = "1.1.0";
   src = ../.;
   buildInputs = libraries;
   nativeBuildInputs = [
@@ -62,6 +62,7 @@ stdenv.mkDerivation {
     mkdir ../compiler
     tar -xzf ${blood} -C ../compiler
     patchelf --set-interpreter ${stdenv.cc.bintools.dynamicLinker} ../compiler/blood
+    substituteInPlace src/spi.blood --replace-fail 'c"libatspi.so.0"' 'c"${at-spi2-core}/lib/libatspi.so.0"'
     substituteInPlace src/doctor.blood \
       --replace-fail 'TOOL_PATH: str = ""' 'TOOL_PATH: str = "${tools}:${at-spi2-core}/libexec"'
     export NIX_LDFLAGS="$NIX_LDFLAGS -rpath ${lib.makeLibraryPath libraries}"
@@ -82,6 +83,8 @@ stdenv.mkDerivation {
   '';
   doInstallCheck = true;
   installCheckPhase = ''
+    # Pure compositor commands must not eagerly load the accessibility stack.
+    if patchelf --print-needed $out/bin/agent-computer | grep -q '^libatspi'; then exit 1; fi
     $out/bin/agent-computer --help
     test "$($out/bin/agent-computer --version)" = "agent-computer $version"
     grep -F "version: \"$version\"" package.blood

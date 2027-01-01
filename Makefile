@@ -6,7 +6,7 @@ SPI_DATA ?= /usr/share
 all: agent-computer
 
 agent-computer: package.blood $(wildcard src/*.blood)
-	$(BLOOD) build --offline -o $@
+	$(BLOOD) build --offline --opt z --lto thin -o $@
 
 install: agent-computer
 	install -Dm755 agent-computer $(DESTDIR)$(PREFIX)/bin/agent-computer

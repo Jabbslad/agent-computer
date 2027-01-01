@@ -14,24 +14,26 @@ priv fn display_socket() -> std.os.Fd needs { std.sys.Host } fails { std.sys.IoE
     std.sys.Unix.connect("$dir/$display")?
 }
 
-// Registry objects are per connection. Use a separate sync for each bind so
-// no registry globals or in-flight protocol replies are accidentally consumed.
-priv fn bind_global(fd: std.os.Fd, name: str, id: u32) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+// One registry round trip per connection. Bind requested globals at IDs 4..N.
+priv fn bind_globals(fd: std.os.Fd, names: std.Vec<str>) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
     let b = std.bytes.Bytes.new()
-    let registry = id - 2
-    request(mut b, 1, 1, [registry])
-    request(mut b, 1, 0, [id - 1])
+    request(mut b, 1, 1, [2])
+    request(mut b, 1, 0, [3])
     std.sys.Net.send(fd, b.view_of())?
-    let global_id = roundtrip(fd, id - 1, name, registry)?
-    if global_id == 0 { std.sys.Stdio.eprintln("Wayland interface unavailable: $name"); return false }
+    let ids = std.Vec.filled(names.len(), 0u32)
+    if !read_sync(fd, 3, names, mut ids)? { return false }
     b.clear()
-    request(mut b, registry, 0, [global_id, (name.len() + 1).to_u32()])
-    b.push_str(name)
-    b.push_byte(0)
-    while b.len() % 4 != 0 { b.push_byte(0) }
-    b.push_u32_le(1)
-    b.push_u32_le(id)
-    b.put_u32_le(4, b.len().to_u32() << 16)
+    for i in 0..names.len() {
+        if ids[i] == 0 { std.sys.Stdio.eprintln("Wayland interface unavailable: ${names[i]}"); return false }
+        let begin = b.len()
+        request(mut b, 2, 0, [ids[i], (names[i].len() + 1).to_u32()])
+        b.push_str(names[i])
+        b.push_byte(0)
+        while b.len() % 4 != 0 { b.push_byte(0) }
+        b.push_u32_le(1)
+        b.push_u32_le(4 + i.to_u32())
+        b.put_u32_le(begin + 4, (b.len() - begin).to_u32() << 16)
+    }
     std.sys.Net.send(fd, b.view_of())?
     true
 }
@@ -40,22 +42,21 @@ priv fn sync_display(fd: std.os.Fd, callback: u32) -> bool needs { std.sys.Net }
     let b = std.bytes.Bytes.new()
     request(mut b, 1, 0, [callback])
     std.sys.Net.send(fd, b.view_of())?
-    roundtrip(fd, callback)? != 0
+    let ids: std.Vec<u32> = []
+    read_sync(fd, callback, [], mut ids)?
 }
 
-priv fn open_pointer(fd: std.os.Fd) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
-    if !bind_global(fd, POINTER_MANAGER, 4)? { return false }
+priv fn open_pointer(fd: std.os.Fd) -> bool needs { std.sys.Host, Posix } fails { std.sys.IoError } {
+    let _guard = Posix.alarm(5)
+    if !bind_globals(fd, [POINTER_MANAGER])? { return false }
     let b = std.bytes.Bytes.new()
     request(mut b, 4, 0, [0, 5])
     std.sys.Net.send(fd, b.view_of())?
     sync_display(fd, 6)?
 }
 
-priv fn pointer(verb: str, x: i64, y: i64) -> u8 needs { std.sys.Host, Posix } fails { std.sys.IoError, std.json.Bad } {
+priv fn pointer(fd: std.os.Fd, verb: str, x: i64, y: i64) -> u8 needs { std.sys.Host, Posix } fails { std.sys.IoError, std.json.Bad } {
     let _guard = Posix.alarm(5)
-    let fd = display_socket()?
-    defer std.sys.Fs.close_quiet(move fd)
-    if !open_pointer(fd)? { return 7 }
     let b = std.bytes.Bytes.new()
     if verb == "move" {
         let before = cursor()?

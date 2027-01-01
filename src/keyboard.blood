@@ -20,21 +20,32 @@ priv fn send_keys(fd: std.os.Fd, symbols: std.Vec<u32>, mods: u32) -> bool needs
     std.sys.Fs.write_all(file, map)?
     std.sys.Fs.write_all(file, [0u8])?
     let b = std.bytes.Bytes.new()
-    request(mut b, 8, 0, [1, (map.len() + 1).to_u32()])
+    request(mut b, 6, 0, [1, (map.len() + 1).to_u32()])
     if !send_fd(fd, b, file)? { return false }
     b.clear()
-    request(mut b, 8, 2, [mods, 0, 0, 0])
+    request(mut b, 6, 2, [mods, 0, 0, 0])
     for i in 0..symbols.len() {
         let key = i.to_u32() + 30
-        request(mut b, 8, 1, [timestamp(), key, 1])
-        request(mut b, 8, 1, [timestamp(), key, 0])
+        request(mut b, 6, 1, [timestamp(), key, 1])
+        request(mut b, 6, 1, [timestamp(), key, 0])
     }
-    request(mut b, 8, 2, [0, 0, 0, 0])
+    request(mut b, 6, 2, [0, 0, 0, 0])
     std.sys.Net.send(fd, b.view_of())?
-    sync_display(fd, 9)?
+    sync_display(fd, 7)?
 }
 
-priv fn keyboard(verb: str, text: str) -> u8 needs { std.sys.Host, Native, Posix, std.mem.Arena } fails { std.sys.IoError, std.Malformed } {
+priv fn open_keyboard(fd: std.os.Fd) -> bool needs { std.sys.Host, Posix } fails { std.sys.IoError } {
+    let _guard = Posix.alarm(10)
+    if !bind_globals(fd, ["zwp_virtual_keyboard_manager_v1", "wl_seat"])? { return false }
+    let b = std.bytes.Bytes.new()
+    request(mut b, 4, 0, [5, 6])
+    std.sys.Net.send(fd, b.view_of())?
+    true
+}
+
+priv fn keyboard(fd: std.os.Fd, args: std.Vec<str>) -> u8 needs { std.sys.Host, Native, Posix, std.mem.Arena } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let verb = args[0].clone()
+    let text = args[1].clone()
     let symbols: std.Vec<u32> = []
     let mods: u32 = 0
     if verb == "key" {
@@ -52,16 +63,16 @@ priv fn keyboard(verb: str, text: str) -> u8 needs { std.sys.Host, Native, Posix
         }
     }
     let _guard = Posix.alarm(10)
-    let fd = display_socket()?
-    defer std.sys.Fs.close_quiet(move fd)
-    if !bind_global(fd, "zwp_virtual_keyboard_manager_v1", 4)? || !bind_global(fd, "wl_seat", 7)? { return 7 }
-    let b = std.bytes.Bytes.new()
-    request(mut b, 4, 0, [7, 8])
-    std.sys.Net.send(fd, b.view_of())?
+    let target: std.Option<Window> = .None
+    if args.len() == 4 {
+        target = focus(args[3])?
+        if target is .None { return 1 }
+    }
     let start: u64 = 0
     while start < symbols.len() {
         let chunk: std.Vec<u32> = []
         while start < symbols.len() && chunk.len() < 200 { chunk.push(symbols[start]); start += 1 }
+        if !verified(target, false)? { std.sys.Stdio.eprintln("Target lost focus, moved or is obscured"); return 1 }
         if !send_keys(fd, chunk, mods)? { return 1 }
     }
     0

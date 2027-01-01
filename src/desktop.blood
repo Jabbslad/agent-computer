@@ -5,6 +5,8 @@ priv extern service Posix {
     fn unset(name: std.ffi.CStr) -> i32 fails { std.os.Errno } = "unsetenv"
     fn umask(mask: u32) -> u32 = "umask"
     fn alarm(seconds: u32) -> u32 = "alarm"
+    // Linux LP64 SOL_SOCKET/SO_RCVTIMEO, struct timeval.
+    fn receive_timeout(fd: i32, level: i32, option: i32, @ptr value: [i64], size: u32) -> i32 = "setsockopt"
 }
 
 priv fn set_var(key: std.ffi.CStr, value: str) needs { Posix, std.mem.Arena } fails { std.Malformed, std.os.Errno } {
@@ -90,12 +92,28 @@ priv fn enter(s: Session) needs { Posix, std.mem.Arena } fails { std.os.Errno, s
     set_var(c"DBUS_SESSION_BUS_ADDRESS", s.bus)?
 }
 
-priv fn ready(spec: Desktop) -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    let dir = spec.dir.clone()
-    for _i in 0..100 {
-        if std.sys.Fs.exists("$dir/session")? { break }
-        std.sys.Clock.sleep(std.time.millis(100))
+// desktop.lua publishes the complete session with rename(). Subscribe before
+// checking the file to handle both startup orders without a 100 ms polling tick.
+priv fn await_session(dir: str) -> bool needs { std.sys.Host, std.os.Libc } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 10000000000
+    let watch = std.sys.pal_watch_linux_open() ?? std.sys.LinuxWatchHandles { ifd: -1, ep: -1 }
+    defer std.sys.pal_watch_linux_close(watch.ifd, watch.ep)
+    let active = watch.ifd >= 0 && std.sys.pal_watch_linux_add_watch(watch.ifd, dir, 0x80) >= 0 // IN_MOVED_TO
+    let events = [0u8; 4096]
+    while !std.sys.Fs.exists("$dir/session")? {
+        let now = std.sys.Clock.now()
+        if now >= until { return false }
+        if !active { std.sys.Clock.sleep(std.time.millis(100)); continue }
+        if std.sys.pal_watch_linux_wait(watch.ep, ((until - now + 999999) / 1000000).to_i32())? {
+            let _read = std.sys.pal_watch_linux_read(watch.ifd, mut events)
+        }
     }
+    true
+}
+
+priv fn ready(spec: Desktop) -> u8 needs { std.sys.Host, Posix, std.mem.Arena, std.os.Libc } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let dir = spec.dir.clone()
+    if !await_session(dir)? { std.sys.Stdio.eprintln("Desktop startup timed out"); return 5 }
     let .Some(s) = load_session(dir)? else { return 1 }
     if spec.name != "default" && !place(spec, s.pid)? { return 1 }
     enter(s)?

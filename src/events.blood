@@ -7,8 +7,6 @@ priv extern service Events {
     fn event_cb() -> std.ffi.CFn<fn(u64, u64) -> ()>
     @c_symbol("ac_tick")
     fn tick_cb() -> std.ffi.CFn<fn(u64) -> i32>
-    fn listen(cb: std.ffi.CFn<fn(u64, u64) -> ()>, data: u64, destroy: u64, kind: std.ffi.CStr, error: u64) -> i32 = "atspi_event_listener_register_from_callback"
-    fn event_type() -> u64 = "atspi_event_get_type"
     fn free(kind: u64, value: u64) = "g_boxed_free"
     fn new_loop(context: u64, running: i32) -> u64 = "g_main_loop_new"
     fn run(handle: u64) = "g_main_loop_run"
@@ -19,9 +17,11 @@ priv extern service Events {
 }
 
 @c_fn("ac_event")
-priv fn event(value: u64, handle: u64) needs { Events } {
-    Events.free(Events.event_type(), value)
-    Events.quit(handle)
+priv fn event(value: u64, handle: u64) {
+    provide { std.Unsafe, Spi, Events } {
+        Events.free(Atspi.event_type(symbol(c"atspi_event_get_type")), value)
+        Events.quit(handle)
+    }
 }
 
 @c_fn("ac_tick")
@@ -30,11 +30,12 @@ priv fn tick(handle: u64) -> i32 needs { Events } {
     1 // caller removes the timer for both wakeup paths
 }
 
-priv fn listen_access(handle: u64) -> bool needs { Events } {
+priv fn listen_access(handle: u64) -> bool needs { Spi, Events } {
     let cb = Events.event_cb()
-    Events.listen(cb, handle, 0, c"object:children-changed", 0) != 0 &&
-    Events.listen(cb, handle, 0, c"object:text-changed", 0) != 0 &&
-    Events.listen(cb, handle, 0, c"object:property-change:accessible-name", 0) != 0
+    let fp = symbol(c"atspi_event_listener_register_from_callback")
+    Atspi.register(fp, cb, handle, 0, c"object:children-changed", 0) != 0 &&
+    Atspi.register(fp, cb, handle, 0, c"object:text-changed", 0) != 0 &&
+    Atspi.register(fp, cb, handle, 0, c"object:property-change:accessible-name", 0) != 0
 }
 
 priv fn access_wait(c: Condition, deadline: u64) -> u8 needs { std.sys.Host, Spi, Events } fails { std.sys.IoError } {
@@ -42,6 +43,10 @@ priv fn access_wait(c: Condition, deadline: u64) -> u8 needs { std.sys.Host, Spi
     let handle = Events.new_loop(0, 0)
     defer Events.unref(handle)
     if c.timeout_ms != 0 && !listen_access(handle) { return 1 }
+    observe_access(c, deadline, handle)?
+}
+
+priv fn observe_access(c: Condition, deadline: u64, handle: u64) -> u8 needs { std.sys.Host, Spi, Events } fails { std.sys.IoError } {
     let last: u8 = 5
     loop {
         let now = std.sys.Clock.now()

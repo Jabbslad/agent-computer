@@ -1,0 +1,75 @@
+namespace computer
+
+// A cold CLI otherwise loads AT-SPI, GIO and X11 even for pure Wayland queries.
+// Load once per process and keep the handle live through all GLib callbacks.
+priv extern service Atspi {
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn lookup(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn write(fd: i32, bytes: [u8]) -> i64 = "write"
+    fn quit(code: i32) = "exit"
+    fn duplicate(ptr: u64) -> std.Option<std.ffi.CStr> = "g_strdup"
+    fn free(s: std.ffi.CStr) = "g_free"
+    fn unref(obj: u64) = "g_object_unref"
+    @indirect fn initialize(fp: u64) -> i32
+    @indirect fn process(fp: u64, node: u64, error: u64) -> u32
+    @indirect fn iface(fp: u64, node: u64) -> u64
+    @indirect fn contains(fp: u64, states: u64, state: i32) -> i32
+    @indirect fn set_text(fp: u64, node: u64, value: std.ffi.CStr, error: u64) -> i32
+    @indirect fn number(fp: u64, node: u64, error: u64) -> f64
+    @indirect fn timeouts(fp: u64, ms: i32, startup: i32)
+    @indirect fn root(fp: u64, index: i32) -> u64
+    @indirect fn mask(fp: u64, root: u64, flags: u32)
+    @indirect fn length(fp: u64, node: u64, error: u64) -> i32
+    @indirect fn item(fp: u64, node: u64, index: i32, error: u64) -> u64
+    @indirect fn string(fp: u64, node: u64, error: u64) -> std.Option<std.ffi.CStr>
+    @indirect fn contents(fp: u64, node: u64, start: i32, end: i32, error: u64) -> std.Option<std.ffi.CStr>
+    @indirect fn invoke(fp: u64, action: u64, index: i32, error: u64) -> i32
+    @indirect fn register(fp: u64, cb: std.ffi.CFn<fn(u64, u64) -> ()>, data: u64, destroy: u64, kind: std.ffi.CStr, error: u64) -> i32
+    @indirect fn event_type(fp: u64) -> u64
+}
+
+priv layer Spi = { Atspi }
+
+priv fn symbol(name: std.ffi.CStr) -> u64 needs { Spi } {
+    let fp = Atspi.lookup(0, name)
+    if fp == 0 {
+        let _written = Atspi.write(2, "Missing AT-SPI function\n")
+        Atspi.quit(1)
+    }
+    fp
+}
+
+priv fn load_atspi() -> bool needs { Spi, std.sys.Stdio } {
+    // RTLD_NOW | RTLD_GLOBAL. Only fixed symbol names are looked up.
+    if Atspi.open(c"libatspi.so.0", 0x102) != 0 { return true }
+    std.sys.Stdio.eprintln("Cannot load libatspi.so.0")
+    false
+}
+
+pub fn Spi.init() -> i32 needs { Spi, std.sys.Stdio } {
+    if !load_atspi() { return -1 }
+    Atspi.initialize(symbol(c"atspi_init"))
+}
+
+pub fn Spi.pid(n: u64, e: u64) -> u32 needs { Spi } { Atspi.process(symbol(c"atspi_accessible_get_process_id"), n, e) }
+pub fn Spi.states(n: u64) -> u64 needs { Spi } { Atspi.iface(symbol(c"atspi_accessible_get_state_set"), n) }
+pub fn Spi.has(n: u64, bit: i32) -> i32 needs { Spi } { Atspi.contains(symbol(c"atspi_state_set_contains"), n, bit) }
+pub fn Spi.editable(n: u64) -> u64 needs { Spi } { Atspi.iface(symbol(c"atspi_accessible_get_editable_text_iface"), n) }
+pub fn Spi.fill(n: u64, s: std.ffi.CStr, e: u64) -> i32 needs { Spi } { Atspi.set_text(symbol(c"atspi_editable_text_set_text_contents"), n, s, e) }
+pub fn Spi.value(n: u64) -> u64 needs { Spi } { Atspi.iface(symbol(c"atspi_accessible_get_value_iface"), n) }
+pub fn Spi.current(n: u64, e: u64) -> f64 needs { Spi } { Atspi.number(symbol(c"atspi_value_get_current_value"), n, e) }
+pub fn Spi.timeout(ms: i32, startup: i32) needs { Spi } { Atspi.timeouts(symbol(c"atspi_set_timeout"), ms, startup) }
+pub fn Spi.desktop(i: i32) -> u64 needs { Spi } { Atspi.root(symbol(c"atspi_get_desktop"), i) }
+pub fn Spi.cache(n: u64, flags: u32) needs { Spi } { Atspi.mask(symbol(c"atspi_accessible_set_cache_mask"), n, flags) }
+pub fn Spi.count(n: u64, e: u64) -> i32 needs { Spi } { Atspi.length(symbol(c"atspi_accessible_get_child_count"), n, e) }
+pub fn Spi.child(n: u64, i: i32, e: u64) -> u64 needs { Spi } { Atspi.item(symbol(c"atspi_accessible_get_child_at_index"), n, i, e) }
+pub fn Spi.name(n: u64, e: u64) -> std.Option<std.ffi.CStr> needs { Spi } { Atspi.string(symbol(c"atspi_accessible_get_name"), n, e) }
+pub fn Spi.role(n: u64, e: u64) -> std.Option<std.ffi.CStr> needs { Spi } { Atspi.string(symbol(c"atspi_accessible_get_role_name"), n, e) }
+pub fn Spi.action(n: u64) -> u64 needs { Spi } { Atspi.iface(symbol(c"atspi_accessible_get_action_iface"), n) }
+pub fn Spi.actions(n: u64, e: u64) -> i32 needs { Spi } { Atspi.length(symbol(c"atspi_action_get_n_actions"), n, e) }
+pub fn Spi.text_iface(n: u64) -> u64 needs { Spi } { Atspi.iface(symbol(c"atspi_accessible_get_text_iface"), n) }
+pub fn Spi.text(n: u64, a: i32, b: i32, e: u64) -> std.Option<std.ffi.CStr> needs { Spi } { Atspi.contents(symbol(c"atspi_text_get_text"), n, a, b, e) }
+pub fn Spi.press(n: u64, i: i32, e: u64) -> i32 needs { Spi } { Atspi.invoke(symbol(c"atspi_action_do_action"), n, i, e) }
+pub fn Spi.unref(n: u64) needs { Spi } { Atspi.unref(n) }
+pub fn Spi.duplicate(p: u64) -> std.Option<std.ffi.CStr> needs { Spi } { Atspi.duplicate(p) }
+pub fn Spi.free(s: std.ffi.CStr) needs { Spi } { Atspi.free(s) }

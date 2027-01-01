@@ -1,31 +1,5 @@
 namespace computer
 
-// libatspi's GError** is optional. Do not activate a control if traversal failed.
-priv extern service Spi {
-    fn init() -> i32 = "atspi_init"
-    fn pid(node: u64, error: u64) -> u32 = "atspi_accessible_get_process_id"
-    fn states(node: u64) -> u64 = "atspi_accessible_get_state_set"
-    fn has(states: u64, state: i32) -> i32 = "atspi_state_set_contains"
-    fn editable(node: u64) -> u64 = "atspi_accessible_get_editable_text_iface"
-    fn fill(node: u64, value: std.ffi.CStr, error: u64) -> i32 = "atspi_editable_text_set_text_contents"
-    fn value(node: u64) -> u64 = "atspi_accessible_get_value_iface"
-    fn current(node: u64, error: u64) -> f64 = "atspi_value_get_current_value"
-    fn duplicate(ptr: u64) -> std.Option<std.ffi.CStr> = "g_strdup"
-    fn timeout(ms: i32, startup: i32) = "atspi_set_timeout"
-    fn desktop(index: i32) -> u64 = "atspi_get_desktop"
-    fn count(node: u64, error: u64) -> i32 = "atspi_accessible_get_child_count"
-    fn child(node: u64, index: i32, error: u64) -> u64 = "atspi_accessible_get_child_at_index"
-    fn name(node: u64, error: u64) -> std.Option<std.ffi.CStr> = "atspi_accessible_get_name"
-    fn role(node: u64, error: u64) -> std.Option<std.ffi.CStr> = "atspi_accessible_get_role_name"
-    fn action(node: u64) -> u64 = "atspi_accessible_get_action_iface"
-    fn actions(action: u64, error: u64) -> i32 = "atspi_action_get_n_actions"
-    fn text_iface(node: u64) -> u64 = "atspi_accessible_get_text_iface"
-    fn text(node: u64, start: i32, end: i32, error: u64) -> std.Option<std.ffi.CStr> = "atspi_text_get_text"
-    fn press(action: u64, index: i32, error: u64) -> i32 = "atspi_action_do_action"
-    fn free(s: std.ffi.CStr) = "g_free"
-    fn unref(obj: u64) = "g_object_unref"
-}
-
 priv fn take_string(value: std.Option<std.ffi.CStr>) -> str needs { Spi } {
     let .Some(s) = value else { return "" }
     let text = s.to_str() ?? ""
@@ -34,9 +8,14 @@ priv fn take_string(value: std.Option<std.ffi.CStr>) -> str needs { Spi } {
 }
 
 // Return one owned root. Never expand a scoped query to the entire desktop.
-priv fn tree_root(window: str) -> u64 needs { Spi, std.sys.Host } {
+priv fn tree_root(window: str, one_shot: bool) -> u64 needs { Spi, std.sys.Host } {
     let root = Spi.desktop(0)
-    if root == 0 || window == "" { return root }
+    if root == 0 { return 0 }
+    // libatspi already fetches GetItems. Reuse it only for one-shot reads,
+    // never for waits, assertions or actions that require fresh state.
+    // Keep child enumeration live: GTK's cache can include extra hidden nodes.
+    if one_shot { Spi.cache(root, 0x7d) } // ATSPI_CACHE_DEFAULT minus CHILDREN
+    if window == "" { return root }
     defer Spi.unref(root)
     let windows = clients() ?? { return 0 }
     let pid: i64 = 0
@@ -75,7 +54,7 @@ priv fn tree_root(window: str) -> u64 needs { Spi, std.sys.Host } {
 // Search returns 0 for a match, 3 for absence, and 1 for an incomplete tree.
 // Never interpret a failed traversal as proof that something disappeared.
 priv fn scan(target: str, reading: bool, search: bool, deadline: u64, window: str) -> u8 needs { Spi, std.sys.Host } fails { std.sys.IoError } {
-    let root = tree_root(window)
+    let root = tree_root(window, !search)
     if root == 0 { return 1 }
     let queue: std.Vec<u64> = [root]
     let at: u64 = 0
@@ -106,8 +85,7 @@ priv fn scan(target: str, reading: bool, search: bool, deadline: u64, window: st
         } else if target == "" {
             let row: std.Vec<str> = [role, label]
             if value is .Some(s) { row.push(s) }
-            std.sys.Stdio.write_out(std.json.encode(row))?
-            std.sys.Stdio.write_out("\n")?
+            std.sys.Stdio.write_out("${std.json.encode(row)}\n")?
         }
         let count = Spi.count(obj, 0)
         if count < 0 && target != "" { return 1 }
@@ -125,7 +103,7 @@ priv fn scan(target: str, reading: bool, search: bool, deadline: u64, window: st
 }
 
 test "private accessibility registry" {
-    provide { Spi, Events, std.sys.Host } {
+    provide { std.Unsafe, Spi, Events, std.sys.Host } {
         let .Some(missing) = condition(["wait", "control", "nonexistent test control", "--timeout", "200ms"]) else { assert false; return }
         let started = std.sys.Clock.now()
         assert access_wait(missing, started + 200000000)? == 5

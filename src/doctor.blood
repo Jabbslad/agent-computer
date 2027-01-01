@@ -25,8 +25,8 @@ priv fn compatible(version: str) -> bool {
 }
 
 // No startup, screen capture, user data or changes to the host session.
-priv fn doctor() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    let ok = true
+priv fn doctor() -> u8 needs { std.sys.Host, Spi } fails { std.sys.IoError } {
+    let ok = load_atspi()
     for name in ["Hyprland", "hyprctl", "systemctl", "systemd-run", "dbus-run-session", "dbus-update-activation-environment", "grim", "notify-send", "wf-recorder", "ffmpeg"] {
         if std.sys.which(name, .AllowScripts) is .None {
             std.sys.Stdio.eprintln("Missing executable: $name")

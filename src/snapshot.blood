@@ -40,7 +40,7 @@ priv fn identity(node: u64) -> str needs { Spi, std.Unsafe } {
     if path == 0 { return "" }
     let name = take_string(Spi.duplicate(path))
     let pid = Spi.pid(node, 0)
-    if pid == 0 || !name.starts_with("/") { return "" }
+    if pid == 0 || pid == std.u32.MAX || !name.starts_with("/") { return "" }
     "$pid:$name"
 }
 
@@ -61,10 +61,12 @@ priv fn describe(node: u64, role: str, name: str) -> Control needs { Spi, std.Un
         // GTK4 exposes SENSITIVE without ENABLED for actionable widgets.
         if (Spi.has(flags, 8) == 0 && Spi.has(flags, 24) == 0) || Spi.has(flags, 6) != 0 { states.push("disabled") }
     } else { states.push("disabled") }
-    let action = Spi.action(node)
-    if action != 0 {
-        if role != "label" && Spi.actions(action, 0) > 0 { interactive = true }
-        Spi.unref(action)
+    if !interactive && role != "label" {
+        let action = Spi.action(node)
+        if action != 0 {
+            interactive = Spi.actions(action, 0) > 0
+            Spi.unref(action)
+        }
     }
     let value = Spi.value(node)
     if value != 0 {
@@ -108,10 +110,12 @@ priv fn publish(mut fresh: Snapshot, old: Snapshot, f: Filter, file: str) needs 
             fresh.next += 1
         }
     }
-    std.sys.Fs.write_atomic(file, std.json.encode(fresh))?
+    if old.next != fresh.next || old.scope != fresh.scope || old.items != fresh.items {
+        std.sys.Fs.write_atomic(file, std.json.encode(fresh))?
+    }
     let current: std.Map<str, Control> = std.Map.new()
     for row in fresh.items {
-        current.insert(row.identity.clone(), row.clone())
+        if f.diff { current.insert(row.identity.clone(), row.clone()) }
         if !shown(row, f) { continue }
         if f.diff && previous.get_view(row.identity) is .Some(prev) && prev == row { continue }
         emit_control(row, if f.diff { "+ " } else { "" }, f.json)?
@@ -143,28 +147,43 @@ priv fn activate(node: u64, verb: str, value: str) -> u8 needs { Spi, std.mem.Ar
     0
 }
 
-priv fn semantic(args: std.Vec<str>, dir: str) -> u8 needs { std.sys.Host, Spi, Posix, std.Unsafe, std.mem.Arena } fails { std.sys.IoError, std.Malformed } {
+priv fn semantic(args: std.Vec<str>, dir: str, connected: bool = false) -> u8 needs { std.sys.Host, Spi, Posix, std.Unsafe, std.mem.Arena } fails { std.sys.IoError, std.Malformed } {
     let verb = args[0].clone()
     let first: u64 = if verb == "fill" { 3 } else if verb == "clear" || verb == "press" { 2 } else { 1 }
     if args.len() < first { return 2 }
     let .Some(f) = filters(args, first) else { return 2 }
     let _previous = Posix.alarm(15)
-    if Spi.init() != 0 { return 1 }
+    if !connected && Spi.init() != 0 { return 1 }
     if verb == "read" || verb == "controls" { return scan("", verb == "read", false, 0, f.window)? }
     let target = if first > 1 { args[1].clone() } else { "" }
     if first > 1 && target == "" { return 2 }
     let file = "$dir/snapshot.json"
     let lock = std.sys.Fs.lock_path("$dir/snapshot.lock")?
     defer std.sys.Fs.Lock.release(move lock)
-    let raw = std.sys.Fs.read_text(file) ?? ""
-    let old: Snapshot = std.json.decode(raw) ?? Snapshot {}
-    let scope = if digits(target) && f.window == "" { old.scope.clone() } else { f.window.clone() }
-    let root = tree_root(scope)
+    let numbered = digits(target)
+    let old = Snapshot {}
+    if numbered || verb == "snapshot" {
+        let raw = std.sys.Fs.read_text(file) ?? ""
+        old = std.json.decode(raw) ?? Snapshot {}
+    }
+    let scope = if numbered && f.window == "" { old.scope.clone() } else { f.window.clone() }
+    // Resolve the previous ID once, then verify its identity against live nodes.
+    let expected: std.Option<Control> = .None
+    if numbered {
+        let number = std.num.parse_u64(target) ?? 0
+        for prev in old.items {
+            if prev.id == number && number != 0 { expected = .Some(prev.clone()); break }
+        }
+        if expected is .None || old.scope != scope {
+            std.sys.Stdio.eprintln("Missing or stale control; take a new snapshot")
+            return 3
+        }
+    }
+    let root = tree_root(scope, verb == "snapshot")
     if root == 0 { std.sys.Stdio.eprintln("No unique accessible window"); return 3 }
     let queue: std.Vec<u64> = [root]
     defer { for j in 0..queue.len() { Spi.unref(queue[j]) } }
     let fresh = Snapshot { scope, next: old.next }
-    let number = std.num.parse_u64(target) ?? 0
     let selected: u64 = 0
     let at: u64 = 0
     while at < queue.len() {
@@ -173,17 +192,13 @@ priv fn semantic(args: std.Vec<str>, dir: str) -> u8 needs { std.sys.Host, Spi, 
         let name = take_string(Spi.name(obj, 0))
         let role = take_string(Spi.role(obj, 0))
         if role == "invalid" || role == "" { return 1 }
-        if role != "password text" && role != "desktop frame" && (target == "" || digits(target) || name == target) {
+        let candidate = if expected is .Some(prev) { prev.name == name && prev.role == role } else { target == "" || name == target }
+        if role != "password text" && role != "desktop frame" && candidate {
             let row = describe(obj, role, name)
             if verb == "snapshot" {
                 if row.interactive || name != "" { fresh.items.push(row) }
             } else {
-                let matched = !digits(target)
-                if !matched && old.scope == fresh.scope {
-                    for prev in old.items {
-                        if prev.id == number && same(prev, row) { matched = true; break }
-                    }
-                }
+                let matched = if expected is .Some(prev) { same(prev, row) } else { true }
                 let eligible = if verb == "press" { row.interactive && role != "label" } else { row.states.contains("editable") }
                 if matched && eligible {
                     if row.states.contains("disabled") { std.sys.Stdio.eprintln("Disabled control"); return 1 }

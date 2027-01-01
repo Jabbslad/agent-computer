@@ -9,7 +9,8 @@ priv extern service Png {
 }
 
 priv fn save_pixels(file: str, pixels: [u8], width: u64, height: u64, format: u32) -> bool needs { Png, std.mem.Arena } fails { std.Malformed } {
-    if width == 0 || height == 0 || width > 32768 || height > 32768 || pixels.len() != width * height * 4 { return false }
+    let channels: u64 = if format == 2 || format == 18 { 3 } else { 4 }
+    if width == 0 || height == 0 || width > 32768 || height > 32768 || pixels.len() != width * height * channels { return false }
     let image = std.bytes.Bytes.new()
     image.resize(104, 0)
     image.put_u32_le(8, 1)
@@ -25,31 +26,36 @@ priv fn next_frame(fd: std.os.Fd, mut b: std.bytes.Bytes) -> u32 needs { std.sys
         b.clear()
         while b.len() < 8 {
             let left = 8 - b.len()
-            if std.sys.Net.recv_upto(fd, mut b, left)? == 0 { return 3 }
+            if std.sys.Net.recv_upto(fd, mut b, left)? == 0 { return 65535 }
         }
         let obj = std.bytes.load_u32_le(b.view_of(), 0)
         let header = std.bytes.load_u32_le(b.view_of(), 4)
         let size = (header >> 16).to_u64()
-        if size < 8 || size % 4 != 0 || (obj == 1 && (header & 65535) == 0) { return 3 }
+        if size < 8 || size % 4 != 0 || (obj == 1 && (header & 65535) == 0) { return 65535 }
         while b.len() < size {
             let left = size - b.len()
-            if std.sys.Net.recv_upto(fd, mut b, left)? == 0 { return 3 }
+            if std.sys.Net.recv_upto(fd, mut b, left)? == 0 { return 65535 }
         }
-        if obj == 11 { return header & 65535 }
+        if obj == 7 { return header & 65535 }
     }
 }
 
-priv fn native_shot(file: str, box: str, factor: f64) -> bool needs { std.sys.Host, Native, Posix, Png, std.mem.Arena } fails { std.sys.IoError, std.Malformed } {
-    let _guard = Posix.alarm(8)
+priv fn native_shot(file: str, box: str, factor: f64, handle: u32) -> bool needs { std.sys.Host, Native, Posix, Png, std.mem.Arena } fails { std.sys.IoError, std.Malformed } {
     let fd = display_socket()?
     defer std.sys.Fs.close_quiet(move fd)
-    if !bind_global(fd, "zwlr_screencopy_manager_v1", 4)? || !bind_global(fd, "wl_output", 7)? || !bind_global(fd, "wl_shm", 10)? { return false }
+    // A vanished toplevel can receive no frame event. Time out reads instead
+    // of terminating the process, so the caller removes the reserved PNG.
+    if Posix.receive_timeout(fd.borrow().raw_fd(), 1, 20, [8i64, 0i64], 16) != 0 { return false }
+    let window = handle != 0
+    let manager = if window { "hyprland_toplevel_export_manager_v1" } else { "zwlr_screencopy_manager_v1" }
+    if !bind_globals(fd, [manager, "wl_output", "wl_shm"])? { return false }
     let b = std.bytes.Bytes.new()
-    if box == "" { request(mut b, 4, 0, [11, 0, 7]) }
+    if window { request(mut b, 4, 0, [7, 0, handle]) }
+    else if box == "" { request(mut b, 4, 0, [7, 0, 5]) }
     else {
         let parts = box.replace(",", " ").replace("x", " ").split(" ")
         if parts.len() != 4 { return false }
-        let words: std.Vec<u32> = [11, 0, 7]
+        let words: std.Vec<u32> = [7, 0, 5]
         for part in parts {
             let n = std.num.parse_i64(part) ?? { return false }
             if n < 0 || n > 32768 { return false }
@@ -72,31 +78,44 @@ priv fn native_shot(file: str, box: str, factor: f64) -> bool needs { std.sys.Ho
     defer std.sys.Fs.close_quiet(move pool)
     std.sys.Fs.truncate(pool, size)?
     b.clear()
-    request(mut b, 10, 0, [12, size.to_u32()])
+    request(mut b, 6, 0, [8, size.to_u32()])
     if !send_fd(fd, b, pool)? { return false }
     b.clear()
-    request(mut b, 12, 0, [13, 0, width, height, stride, fmt])
-    request(mut b, 11, 0, [13])
+    request(mut b, 8, 0, [9, 0, width, height, stride, fmt])
+    if window { request(mut b, 7, 0, [9, 1]) } // ignore damage; capture unchanged surfaces too
+    else { request(mut b, 7, 0, [9]) }
     std.sys.Net.send(fd, b.view_of())?
     let invert = false
     loop {
         let opcode = next_frame(fd, mut b)?
-        if opcode == 2 { break }
-        if opcode != 1 || b.len() != 12 { return false }
+        // Export has extra damage, linux_dmabuf and buffer_done events.
+        if window && (opcode == 1 || opcode == 5 || opcode == 6) { continue }
+        if opcode == (if window { 3 } else { 2 }) { break }
+        if opcode != (if window { 2 } else { 1 }) || b.len() != 12 { return false }
         invert = (std.bytes.load_u32_le(b.view_of(), 8) & 1) != 0
     }
     let pixels = std.sys.Fs.read_exact_at(pool, 0, size)?
     let w = (width.to_f64() * factor + 0.5).to_u64()
     let h = (height.to_f64() * factor + 0.5).to_u64()
     if w == 0 || h == 0 || w * h > 67108864 { return false }
-    let out = std.bytes.Bytes.with_capacity(w * h * 4)
+    let format: u32 = if fmt <= 1 { 18 } else { 2 } // BGR or RGB; captures are opaque
+    if !invert && w == width.to_u64() && h == height.to_u64() && stride == width * 4 {
+        // Compact opaque pixels in place; the destination never overtakes the source.
+        for i in 0..w * h {
+            pixels[i * 3] = pixels[i * 4]
+            pixels[i * 3 + 1] = pixels[i * 4 + 1]
+            pixels[i * 3 + 2] = pixels[i * 4 + 2]
+        }
+        return save_pixels(file, pixels.view_range(0, w * h * 3), w, h, format)?
+    }
+    let out = std.bytes.Bytes.with_capacity(w * h * 3)
     for y in 0..h {
         let sy = y * height.to_u64() / h
         let line = (if invert { height.to_u64() - 1 - sy } else { sy }) * stride.to_u64()
         for x in 0..w {
             let at = line + 4 * (x * width.to_u64() / w)
-            out.push_u32_le(std.bytes.load_u32_le(pixels.view_of(), at) | 0xff000000)
+            out.push_u24_le(std.bytes.load_u32_le(pixels.view_of(), at) & 0xffffff)
         }
     }
-    save_pixels(file, out.view_of(), w, h, if fmt <= 1 { 19 } else { 3 })?
+    save_pixels(file, out.view_of(), w, h, format)?
 }

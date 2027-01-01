@@ -56,7 +56,7 @@ Put `~/.local/bin` on your PATH. Load `~/.local/share/agent-computer/host.lua` i
 agent-computer doctor                 # checks prerequisites without starting a desktop
 agent-computer monitors               # starts the service and returns JSON
 agent-computer launch ghostty --gtk-single-instance=false
-agent-computer windows
+agent-computer windows --compact      # mapped windows, one compact JSON array
 agent-computer show
 agent-computer hide
 agent-computer screenshot             # prints the path to a private PNG
@@ -64,11 +64,32 @@ agent-computer controls               # accessible role/name pairs
 agent-computer --help
 ```
 
-`controls`, `read` and `press LABEL` use the nested accessibility bus. Some apps do not expose a tree; use screenshots and `click X Y` instead. Window screenshots crop visible pixels and can include overlapping content. `--foreground` permits only `windows`, `monitors`, `layers` and `screenshot` on the live session. Ask before inspecting it. Remove screenshots after review.
+`windows --compact` keeps the address, class, title, workspace name, position (`at`), size, visibility and `focusHistoryID` of each mapped window. Use `expect focused CLASS` to verify focus rather than inferring it from the history. Plain `windows` still returns the full compositor response.
+
+`controls`, `read` and `press LABEL` use the nested accessibility bus. Some apps do not expose a tree; use screenshots and `click X Y` instead. In the private desktop, `screenshot --window CLASS_OR_ADDRESS` exports the selected window surface without focusing it. It excludes covering windows and unrelated layers. The target must be mapped on an active workspace. Ambiguous targets, changed identities and failed exports return an error, not a desktop crop. Use `--region` to test actual stacking, shadows or popups. Foreground window screenshots still crop visible pixels and can include overlapping content. `--foreground` permits only `windows`, `monitors`, `layers` and `screenshot` on the live session. Ask before inspecting it. Remove screenshots after review.
 
 The desktop survives the agent exiting. `agent-computer stop` closes it and its managed apps; save work first. For startup failures see `journalctl --user -u agent-computer.service -b`. `doctor` doesn't test GPU buffer sharing, verify a keybinding, or guarantee that a particular app supports accessibility.
 
-## CLI contract and verification (1.0)
+## Command sequences
+
+`sequence` runs a JSON array of argument arrays in one private session. Pass the JSON directly or use `-` for stdin. Every argument, including a coordinate, is a string.
+
+```sh
+agent-computer sequence - --json <<'JSON'
+[
+  ["wait", "window", "zenity", "--timeout", "5s"],
+  ["key", "ctrl+a", "--window", "zenity"],
+  ["type", "Example", "--window", "zenity"],
+  ["wait", "text", "Example", "--window", "zenity"]
+]
+JSON
+```
+
+Allowed steps: `focus`, `key`, `type`, `move`, `click`, `drag`, `scroll`, `press`, `fill`, `clear`, `wait` and `expect`. No launch, shell, lifecycle, nested sequence or foreground operations. Put `--session NAME` on the outer command and `--window` on **each** targeted step. A previous focus check does not lock focus. Do not pass credentials or run untrusted plans.
+
+The CLI checks syntax for all 1–64 steps (64 KiB total) before acting, then checks windows and controls against the live UI. Keyboard, pointer and accessibility connections are reused within that invocation only. The first failure stops execution without undoing completed steps. Success is silent unless `--json` is requested. The report contains `ok`, `code`, `completed`, `failed_step` (one-based; 0 for success or setup failure) and `elapsed_ms`. A preflight error can identify a later step while `completed` remains zero. Use explicit assertions to verify outcomes.
+
+## CLI contract and verification (1.x)
 
 `agent-computer --version --json` and `capabilities --json` print version, schema, command names, compositor, foreground-input policy and Bubblewrap discovery without starting a session. Discovery is not proof of isolation: use `doctor --security`. Within schema 1, clients should ignore added fields. `sessions --json` returns an array; `status --json` and `permissions --json` return objects. `snapshot --json` emits one object per line. `windows`, `layers` and `monitors` pass through compositor JSON, whose fields follow Hyprland, not the CLI schema. Image and video commands print paths, not encoded media. Keep stderr separate.
 
@@ -84,7 +105,7 @@ nix develop .#tests -c python3 -B tests/live.py "$binary" --repeat 100
 nix develop .#tests -c python3 -B tests/benchmark.py "$binary" --samples 20
 ```
 
-The last two commands need a live compatible Hyprland session and the host rule. They use random disposable desktops, never the default. The live suite checks synthetic credentials, mount permissions, changed grants, loopback isolation, separate clipboards, GUI interactions and display scaling. It tests specific behaviors, not sandbox completeness. The benchmark prints JSON lines for warm windows, accessibility, screenshot and key operations, with latency, CPU usage, separate GNU time RSS samples and raw output sizes. Byte counts are not model token counts. `--reference PATH` optionally benchmarks a trusted CLI accepting `computer VERB --foreground --json` against the same disposable display. Results are hardware-specific.
+The last two commands need a live compatible Hyprland session and the host rule. They use random disposable desktops, never the default. The live suite checks synthetic credentials, mount permissions, changed grants, loopback isolation, separate clipboards, GUI interactions and display scaling. It tests specific behaviors, not sandbox completeness. The benchmark measures CLI startup (`--version`), binary size, application readiness, idle service CPU time, window queries, accessibility, typing, pointer movement, dragging and separate region/window/display captures. It reports PNG size, latency, CPU time, separate GNU time RSS samples and raw output sizes. Add `--starts 8` to alternate fresh desktop launches and readiness checks between builds. Byte counts are not model token counts. Pointer tests use identical desktop coordinates in the disposable window; the reference drag is set to the same 16 steps. The benchmark verifies resulting field text, pointer position, selection replacement and PNG dimensions outside the timed intervals. Pass `--baseline /path/to/older/agent-computer` to compare two builds against the same fixture. Both builds must support named sessions; the compact view is measured for the candidate only. The final two rows compare the same five verified operations through separate invocations and a single sequence on the candidate. `--reference PATH` optionally benchmarks a trusted CLI accepting `computer VERB --foreground --json` against the same disposable display. Results are hardware-specific.
 
 For releases, match the version in `package.blood`, `src/main.blood` and `nix/package.nix`, check the live suite and push a matching `vX.Y.Z` tag. CI rebuilds on native x86-64 and ARM64 runners, checks the schema, and creates a source release only after both jobs succeed. Hardware-dependent tests are not run on hosted CI.
 
@@ -205,7 +226,7 @@ Each engine has one persistent profile under `$XDG_DATA_HOME/agent-computer` (de
 
 ## Native desktop I/O (0.5)
 
-The CLI queries Hyprland over its Unix socket. Input uses the Wayland virtual keyboard and virtual pointer protocols. On the default nested display, captures use `zwlr_screencopy_manager_v1`, shared memory and libpng. Foreground, multiple or scaled outputs, and unsupported formats use `grim`. Window capture is still a crop, not an unobscured surface export. The native protocol and ABI code targets little-endian 64-bit Linux. `systemctl` still handles on-demand startup and `notify-send` handles human assistance.
+The CLI queries Hyprland over its Unix socket. AT-SPI loads on demand for accessibility commands; `doctor` checks the library without connecting to the accessibility bus. Nix pins the library path; other Linux installations use the system `libatspi.so.0`. Input uses the Wayland virtual keyboard and virtual pointer protocols. Private window capture uses `hyprland_toplevel_export_manager_v1`. Screen and region captures on the default nested display use `zwlr_screencopy_manager_v1`. The native paths share a single registry handshake and use shared memory. Opaque captures discard only the unused alpha byte before lossless RGB encoding. Compared with the earlier fast RGBA encoder, this typically reduces file size but costs more CPU time on large images. Visual diffs still support alpha. Foreground, multiple or scaled output captures and unsupported screen formats use `grim`. Repeated screen captures can be limited by the host's `misc.render_unfocused_fps`; the CLI never raises this global limit. On scaled displays, check the PNG dimensions against logical window geometry before using pixel coordinates as input. The native protocol and ABI code targets little-endian 64-bit Linux. `systemctl` still handles on-demand startup and `notify-send` handles human assistance.
 
 ## Semantic snapshots (0.4)
 

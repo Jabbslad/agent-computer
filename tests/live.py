@@ -119,10 +119,17 @@ def gui(binary, tmp, repeat):
         call(*one, 'focus', 'zenity')
         call(*one, 'expect', 'focused', 'zenity')
         call(*one, 'wait', 'focused', 'zenity', '--timeout', '1s')
+        full, = json.loads(call(*one, 'windows'))
+        compact, = json.loads(call(*one, 'windows', '--compact'))
+        for key in ('address', 'class', 'title', 'at', 'size', 'focusHistoryID'):
+            assert compact[key] == full[key]
+        assert compact['workspace'] == full['workspace']['name'] and compact['visible']
+        assert json.loads(call(*two, 'windows', '--compact')) == []
         call(*two, 'expect', 'window', 'zenity', '--not')
         call(*one, 'wait', 'control', 'Finish', '--window', 'zenity')
         rows = call(*one, 'snapshot', '--interactive', '--json', '--window', 'zenity').splitlines()
         field, = [r for r in (json.loads(line)['control'] for line in rows) if 'editable' in r['states']]
+        assert not call(*one, 'snapshot', '--window', 'zenity', '--diff')
         for index in range(repeat):
             text = f'check-{index}-done'
             call(*one, 'fill', str(field['id']), 'sample')
@@ -133,11 +140,44 @@ def gui(binary, tmp, repeat):
             assert ['text', 'Field', text] in values, 'Unexpected field contents'
             call(*two, 'expect', 'text', text, '--not')
         print(f'{repeat} verified fill/select/type cycles passed')
+        steps = [['fill', str(field['id']), 'first'],
+                 ['key', 'ctrl+a', '--window', 'zenity'], ['type', 'second', '--window', 'zenity'],
+                 ['wait', 'text', 'second', '--window', 'zenity'],
+                 ['key', 'ctrl+a', '--window', 'zenity'], ['type', 'final', '--window', 'zenity'],
+                 ['wait', 'text', 'final', '--window', 'zenity'], ['expect', 'focused', 'zenity']]
+        report = json.loads(subprocess.check_output([*one, 'sequence', '-', '--json'],
+                                                   input=json.dumps(steps), text=True, timeout=20))
+        assert report['ok'] and report['completed'] == len(steps)
+        for plan, code, completed in [([['clear', 'Field'], ['launch', 'true']], 2, 0),
+                                      ([['expect', 'focused', 'zenity'], ['expect', 'window', 'absent'], ['clear', 'Field']], 3, 1),
+                                      ([['wait', 'control', 'absent', '--timeout', '100ms'], ['clear', 'Field']], 5, 0)]:
+            report = json.loads(call(*one, 'sequence', json.dumps(plan), '--json', code=code))
+            assert not report['ok'] and report['completed'] == completed
+            call(*one, 'expect', 'text', 'final', '--window', 'zenity')
+        call(*one, '--foreground', 'sequence', json.dumps(steps), code=2)
         image = tmp / 'test.png'
         call(*one, 'screenshot', '--window', 'zenity', '--out', image)
         assert image.stat().st_mode & 0o777 == 0o600
         assert json.loads(call(binary, 'compare', image, image))['changed'] == 0
         call(*one, 'screenshot', '--out', image, code=1)
+        # A second dialog covers the first. The background surface must stay
+        # recognisable and capturing it must not steal focus from the cover.
+        call(*one, 'launch', zenity, '--info', '--title=Cover', '--text=Overlapping dialog', '--timeout=30')
+        call(*one, 'wait', 'control', 'Overlapping dialog')
+        cover, = [w for w in json.loads(call(*one, 'windows')) if w['title'] == 'Cover']
+        call(*one, 'focus', cover['address'])
+        call(*one, 'screenshot', '--window', 'zenity', '--out', tmp / 'ambiguous.png', code=1)
+        assert not (tmp / 'ambiguous.png').exists()
+        behind, visible = tmp / 'behind.png', tmp / 'visible.png'
+        box = ','.join(map(str, full['at'] + full['size']))
+        call(*one, 'screenshot', '--region', box, '--out', visible)
+        call(*one, 'screenshot', '--window', full['address'], '--out', behind)
+        call(*one, 'expect', 'focused', cover['address'])
+        def changed(path):
+            return json.loads(call(binary, 'compare', image, path, '--max-percent', '100'))['changed']
+        assert changed(behind) < changed(visible), 'window capture included the overlay'
+        call(*one, 'key', 'Escape', '--window', cover['address'])
+        call(*one, 'wait', 'gone', cover['address'])
         call(*two, 'resize', '1280', '720', '--scale', '1.25')
         screen, = json.loads(call(*two, 'monitors'))
         assert (screen['width'], screen['height'], screen['scale']) == (1280, 720, 1.25)
@@ -145,6 +185,11 @@ def gui(binary, tmp, repeat):
         call(*one, 'press', 'Finish', '--window', 'zenity')
         call(*one, 'wait', 'gone', 'zenity')
         call(*one, 'fill', str(field['id']), 'expired', code=3)
+        call(*one, 'launch', zenity, '--entry', '--title=Live check', '--text=Field', '--ok-label=Finish', '--timeout=30')
+        call(*one, 'wait', 'control', 'Finish', '--window', 'zenity')
+        call(*one, 'fill', str(field['id']), 'expired', code=3)
+        call(*one, 'press', 'Finish', '--window', 'zenity')
+        call(*one, 'wait', 'gone', 'zenity')
         assert json.loads(call(*two, 'wait', 'window', 'zenity', '--timeout', '100ms', '--json', code=5))['status'] == 'timeout'
         call(*two, '--foreground', 'click', '1', '2', code=2)
     print('Desktop, clipboard and GUI checks passed')

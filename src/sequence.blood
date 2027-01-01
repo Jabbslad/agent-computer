@@ -1,0 +1,142 @@
+namespace computer
+
+@derive(std.Json, Copy)
+priv struct SequenceResult { ok: bool, code: u8, completed: u64, failed_step: u64, elapsed_ms: u64 }
+
+// A step is an argv array, never a shell command. Only private input and
+// assertions are allowed. Validate the entire plan before starting a session.
+priv fn valid_step(step: std.Vec<str>) -> bool needs { Native, std.mem.Arena } fails { std.Malformed } {
+    if step.len() < 2 { return false }
+    for arg in step { if arg.contains("\x00") { return false } }
+    let verb = step[0].clone()
+    if verb == "wait" || verb == "expect" { return !step.contains("--json") && condition(step) is .Some(_) }
+    if verb == "fill" || verb == "clear" || verb == "press" {
+        let first: u64 = if verb == "fill" { 3 } else { 2 }
+        return step.len() >= first && step[1] != "" && filters(step, first) is .Some(_)
+    }
+    if !valid_command(verb, step.len() - 1, step) { return false }
+    if verb == "focus" { return true }
+    if verb == "key" {
+        let parts = chord(step[1])
+        return !parts.is_empty() && Native.symbol(std.ffi.CStr.from_str(parts[parts.len() - 1])?, 0) != 0
+    }
+    if verb == "type" {
+        for c in step[1].chars() { if Native.unicode(c) == 0 { return false } }
+        return true
+    }
+    if verb == "scroll" {
+        let delta = std.num.parse_i64(step[1]) ?? 0
+        return delta != 0 && delta >= -32767 && delta <= 32767
+    }
+    if verb == "move" || verb == "click" || verb == "drag" {
+        if coordinates(step, 1, .None) is .None { return false }
+        return verb != "drag" || coordinates(step, 3, .None) is .Some(_)
+    }
+    false
+}
+
+priv fn close_input(move connection: std.Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move connection is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+}
+
+priv fn step_code(step: std.Vec<str>, session: Session, keys: std.Option<std.os.Fd>, mouse: std.Option<std.os.Fd>, handle: u64) -> u8 needs { std.sys.Host, Spi, Events, Posix, Native, std.mem.Arena, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    // A later wait must not inherit an earlier input operation's alarm.
+    defer { let _cancelled = Posix.alarm(0) }
+    let verb = step[0].clone()
+    if verb == "wait" || verb == "expect" {
+        let .Some(c) = condition(step) else { return 2 }
+        let deadline = std.sys.Clock.now() + (if c.timeout_ms == 0 { 5000 } else { c.timeout_ms }) * 1000000
+        if c.kind == "control" || c.kind == "text" { return observe_access(c, deadline, handle)? }
+        return compositor_wait(c, "${session.dir}/hypr/${session.instance}/.socket2.sock", deadline)?
+    }
+    if verb == "type" || verb == "key" {
+        let .Some(fd) = keys else { return 7 }
+        return keyboard(fd, step)?
+    }
+    if verb == "focus" { return if focus(step[1])? is .Some(_) { 0 } else { 1 } }
+    if semantic_command(verb) {
+        Spi.timeout(800, 15000)
+        return semantic(step, session.dir, true)?
+    }
+    let .Some(fd) = mouse else { return 7 }
+    pointer_input(fd, step)?
+}
+
+priv fn execute_plan(steps: std.Vec<std.Vec<str>>, spec: Desktop, mut report: SequenceResult) -> u8 needs { std.sys.Host, Spi, Events, Posix, Native, std.mem.Arena, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    if steps.is_empty() || steps.len() > 64 { return 2 }
+    let needs_keys = false
+    let needs_pointer = false
+    let access = false
+    let listen = false
+    for i in 0..steps.len() {
+        let step = steps[i].clone()
+        if !valid_step(step)? { report.failed_step = i + 1; return 2 }
+        let verb = step[0].clone()
+        if verb == "key" || verb == "type" { needs_keys = true }
+        else if input_count(verb) != 0 { needs_pointer = true }
+        if semantic_command(verb) { access = true }
+        if (verb == "expect" || verb == "wait") && (step[1] == "control" || step[1] == "text") {
+            access = true
+            if verb == "wait" { listen = true }
+        }
+    }
+    if start(spec)? != 0 { return 1 }
+    let .Some(session) = load_session(spec.dir)? else { return 1 }
+    enter(session)?
+    let keys: std.Option<std.os.Fd> = if needs_keys { .Some(display_socket()?) } else { .None }
+    defer close_input(move keys)
+    let mouse: std.Option<std.os.Fd> = if needs_pointer { .Some(display_socket()?) } else { .None }
+    defer close_input(move mouse)
+    if keys is .Some(fd) && !open_keyboard(fd)? { return 7 }
+    if mouse is .Some(fd) && !open_pointer(fd)? { return 7 }
+    let _cancelled = Posix.alarm(0)
+    if access && Spi.init() != 0 { return 1 }
+    // One callback lifetime for the whole invocation, including repeated waits.
+    let handle = if listen { Events.new_loop(0, 0) } else { 0 }
+    defer { if listen { Events.unref(handle) } }
+    if listen && !listen_access(handle) { return 1 }
+    for step in steps {
+        report.failed_step = report.completed + 1
+        let fields = std.sys.Fs.read_text("${spec.dir}/session")?.lines()
+        if fields.len() < 3 || fields[0] != session.display || fields[1] != session.instance || fields[2] != session.bus { return 1 }
+        let code = step_code(step, session, keys, mouse, handle) ?? 1
+        if code != 0 { return code }
+        report.completed += 1
+    }
+    report.failed_step = 0
+    0
+}
+
+priv fn sequence(args: std.Vec<str>, spec: Desktop) -> u8 needs { std.sys.Host, Spi, Events, Posix, Native, std.mem.Arena, std.Unsafe } fails { std.sys.IoError } {
+    let started = std.sys.Clock.now()
+    let report = SequenceResult { ok: false, code: 2, completed: 0, failed_step: 0, elapsed_ms: 0 }
+    if args.len() == 2 || (args.len() == 3 && args[2] == "--json") {
+        let raw = if args[1] == "-" {
+            let bytes = std.sys.Stdio.read_all_bytes(65536) ?? std.bytes.Bytes.new()
+            bytes.to_str() ?? ""
+        } else { args[1].clone() }
+        if raw.len() <= 65536 {
+            let steps: std.Vec<std.Vec<str>> = std.json.decode(raw) ?? []
+            let code = execute_plan(steps, spec, mut report) ?? 1
+            report.code = code
+        }
+    }
+    report.ok = report.code == 0
+    report.elapsed_ms = (std.sys.Clock.now() - started) / 1000000
+    if args.contains("--json") { std.sys.Stdio.write_out("${std.json.encode(report)}\n")? }
+    else if !report.ok { std.sys.Stdio.eprintln("sequence: failed step ${report.failed_step} (0 = setup), code ${report.code}") }
+    report.code
+}
+
+test "sequence rejects unsafe and malformed steps before execution" {
+    provide { Native, std.mem.Arena } {
+        assert valid_step(["key", "ctrl+a", "--window", "editor"])?
+        assert valid_step(["wait", "text", "ok", "--timeout", "1s"])?
+        assert !valid_step(["launch", "example"])?
+        assert !valid_step(["--foreground", "click", "0", "0"])?
+        assert !valid_step(["sequence", "[]"])?
+        assert !valid_step(["drag", "1", "2", "bad", "3"])?
+        assert !valid_step(["key", "ctrl+"])?
+        assert !valid_step(["fill", "Name"])?
+    }
+}

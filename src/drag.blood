@@ -11,40 +11,42 @@ priv fn request(mut b: std.bytes.Bytes, object: u32, opcode: u32, words: [u32]) 
 }
 
 // Read through wl_callback.done, accounting for split or coalesced socket reads.
-priv fn roundtrip(fd: std.os.Fd, callback: u32, interface: str = "", registry: u32 = 2) -> u32 needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn read_sync(fd: std.os.Fd, callback: u32, names: std.Vec<str>, mut ids: std.Vec<u32>) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
     let offset: u64 = 0
-    let manager: u32 = 0
     while buf.len() < 1048576 {
-        if std.sys.Net.recv(fd, mut buf)? == 0 { return 0 }
+        if std.sys.Net.recv(fd, mut buf)? == 0 { return false }
         let data = buf.view_of()
         while offset + 8 <= data.len() {
             let obj = std.bytes.load_u32_le(data, offset)
             let header = std.bytes.load_u32_le(data, offset + 4)
             let length = (header >> 16).to_u64()
-            if length < 8 || length % 4 != 0 { return 0 }
+            if length < 8 || length % 4 != 0 { return false }
             let end = offset + length
             if end > data.len() { break }
             if (header & 65535) == 0 {
-                if obj == 1 { return 0 }
-                if obj == callback { return if interface != "" { manager } else { 1 } }
-                if obj == registry && length >= 20 + interface.len() + 1 && std.bytes.load_u32_le(data, offset + 12).to_u64() == interface.len() + 1 {
-                    if std.bytes.starts_with(data[offset + 16..end], interface) {
-                        manager = std.bytes.load_u32_le(data, offset + 8)
+                if obj == 1 { return false }
+                if obj == callback { return true }
+                if obj == 2 && length >= 24 {
+                    let size = std.bytes.load_u32_le(data, offset + 12).to_u64()
+                    for i in 0..names.len() {
+                        if size == names[i].len() + 1 && length >= 20 + size && std.bytes.starts_with(data[offset + 16..end], names[i]) {
+                            ids[i] = std.bytes.load_u32_le(data, offset + 8)
+                        }
                     }
                 }
             }
             offset = end
         }
     }
-    0
+    false
 }
 
 priv fn timestamp() -> u32 needs { std.sys.Clock } {
     ((std.sys.Clock.now() / 1000000) & 0xffffffff).to_u32()
 }
 
-priv fn drag(p: Point, q: Point, target: std.Option<Window>) -> u8 needs { std.sys.Host, Posix } fails { std.sys.IoError, std.json.Bad } {
+priv fn drag(fd: std.os.Fd, p: Point, q: Point, target: std.Option<Window>) -> u8 needs { std.sys.Host, Posix } fails { std.sys.IoError, std.json.Bad } {
     let screens = monitors()?
     if screens.len() != 1 || screens[0].scale != 1.0 || screens[0].x != 0 || screens[0].y != 0 {
         std.sys.Stdio.eprintln("Drag requires a single unscaled agent display")
@@ -56,10 +58,8 @@ priv fn drag(p: Point, q: Point, target: std.Option<Window>) -> u8 needs { std.s
         if point.x < 0 || point.y < 0 || point.x >= width || point.y >= height { return 2 }
     }
     let _guard = Posix.alarm(5)
-    let fd = display_socket()?
-    defer std.sys.Fs.close_quiet(move fd)
     let b = std.bytes.Bytes.new()
-    if !open_pointer(fd)? || !verified(target, true)? { return 1 }
+    if !verified(target, true)? { return 1 }
     let current = cursor()?
     if current.x != p.x || current.y != p.y { return 1 }
     b.clear()
@@ -78,9 +78,8 @@ priv fn drag(p: Point, q: Point, target: std.Option<Window>) -> u8 needs { std.s
     b.clear()
     request(mut b, 5, 2, [timestamp(), 272, 0])
     request(mut b, 5, 4, [])
-    request(mut b, 1, 0, [7])
     std.sys.Net.send(fd, b.view_of())?
-    if roundtrip(fd, 7)? == 0 { return 1 }
+    if !sync_display(fd, 7)? { return 1 }
     let after = cursor()?
     if after.x != q.x || after.y != q.y { std.sys.Stdio.eprintln("Drag missed endpoint"); return 1 }
     0

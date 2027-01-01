@@ -23,11 +23,37 @@ priv struct Window {
     pid: i64 = 0
     visible: bool = true
     acceptsInput: bool = true
+    focusHistoryID: i64 = -1
     mapped: bool
     hidden: bool
     workspace: Workspace
     at: std.Vec<i64>
     size: std.Vec<i64>
+}
+
+@derive(std.Json)
+priv struct WindowSummary {
+    address: str
+    class: str
+    title: str
+    workspace: str
+    at: std.Vec<i64>
+    size: std.Vec<i64>
+    visible: bool
+    focusHistoryID: i64
+}
+
+priv fn compact_windows(windows: std.Vec<Window>) -> str {
+    let rows: std.Vec<WindowSummary> = []
+    for w in windows {
+        if !w.mapped { continue }
+        rows.push(WindowSummary {
+            address: w.address.clone(), class: w.class.clone(), title: w.title.clone(),
+            workspace: w.workspace.name.clone(), at: w.at.clone(), size: w.size.clone(),
+            visible: w.visible && !w.hidden, focusHistoryID: w.focusHistoryID
+        })
+    }
+    std.json.encode(rows)
 }
 
 @derive(std.Json, Copy)
@@ -83,8 +109,8 @@ priv fn cursor() -> Point needs { std.sys.Host } fails { std.sys.IoError, std.js
     std.json.decode(ipc("j/cursorpos")?)?
 }
 
-priv fn move_to(x: i64, y: i64) -> u8 needs { std.sys.Host, Posix } fails { std.sys.IoError, std.json.Bad } {
-    if pointer("move", x, y)? != 0 { return 1 }
+priv fn move_to(fd: std.os.Fd, x: i64, y: i64) -> u8 needs { std.sys.Host, Posix } fails { std.sys.IoError, std.json.Bad } {
+    if pointer(fd, "move", x, y)? != 0 { return 1 }
     let after = cursor()?
     if after.x != x || after.y != y {
         std.sys.Stdio.eprintln("Pointer missed target; stopping")
@@ -93,25 +119,45 @@ priv fn move_to(x: i64, y: i64) -> u8 needs { std.sys.Host, Posix } fails { std.
     0
 }
 
-// A crop of visible pixels, not a capture of a hidden or obscured surface.
-priv fn window_box(name: str, windows: std.Vec<Window>, screens: std.Vec<Monitor>) -> str {
-    let box = ""
+priv fn visible_window(name: str, windows: std.Vec<Window>, screens: std.Vec<Monitor>) -> std.Option<Window> {
+    let selected: std.Option<Window> = .None
     for w in windows {
         if !w.mapped || w.hidden || !w.visible || !matches(w, name) { continue }
         for screen in screens {
             if w.workspace.id == screen.activeWorkspace.id || (screen.specialWorkspace.id != 0 && w.workspace.id == screen.specialWorkspace.id) {
-                if box != "" || w.at.len() != 2 || w.size.len() != 2 || w.size[0] <= 0 || w.size[1] <= 0 { return "" }
-                box = "${w.at[0]},${w.at[1]} ${w.size[0]}x${w.size[1]}"
+                if selected is .Some(_) || w.at.len() != 2 || w.size.len() != 2 || w.size[0] <= 0 || w.size[1] <= 0 { return .None }
+                selected = .Some(w.clone())
                 break
             }
         }
     }
-    box
+    selected
+}
+
+// Hyprland's v1 export protocol identifies a window by its low 32 address bits.
+// Never guess if two mapped clients share those bits.
+priv fn export_handle(address: str, windows: std.Vec<Window>) -> u32 {
+    if !address_ok(address) { return 0 }
+    let bits = (std.num.parse_u64_radix(address.strip_prefix("0x") ?? "", 16) ?? 0) & 0xffffffff
+    for w in windows {
+        if w.address == address { continue }
+        let other = std.num.parse_u64_radix(w.address.strip_prefix("0x") ?? "", 16) ?? 0
+        if (other & 0xffffffff) == bits { return 0 }
+    }
+    bits.to_u32()
 }
 
 test "Hyprland JSON accepts extra fields and an empty special workspace" {
     let screens: std.Vec<Monitor> = std.json.decode("[{\"id\":0,\"name\":\"WAYLAND-1\",\"activeWorkspace\":{\"id\":1},\"specialWorkspace\":{\"name\":\"\"}}]")?
     let w = Window { class: "test", mapped: true, hidden: false, workspace: Workspace { id: 1 }, at: [-30, 10], size: [40, 50] }
-    assert window_box("test", [w.clone()], screens) == "-30,10 40x50"
-    assert window_box("test", [w.clone(), w], screens) == ""
+    let hidden = w.clone()
+    hidden.mapped = false
+    assert compact_windows([hidden]) == "[]"
+    let rows: std.Vec<WindowSummary> = std.json.decode(compact_windows([w.clone()]))?
+    assert rows.len() == 1 && rows[0].class == "test" && rows[0].at[0] == -30
+    assert visible_window("test", [w.clone()], screens) is .Some(_)
+    assert visible_window("test", [w.clone(), w.clone()], screens) is .None
+    w.address = "0x1234deadbeef"
+    assert export_handle(w.address, [w.clone()]) == 0xdeadbeef
+    assert export_handle("0x4321deadbeef", [w]) == 0
 }

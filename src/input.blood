@@ -116,12 +116,8 @@ priv fn coordinates(args: std.Vec<str>, index: u64, target: std.Option<Window>) 
     .Some(Point { x, y })
 }
 
-priv fn interact(args: std.Vec<str>) -> u8 needs { std.sys.Host, Posix, Native, std.mem.Arena } fails { std.sys.IoError, std.json.Bad, std.Malformed } {
+priv fn pointer_input(fd: std.os.Fd, args: std.Vec<str>) -> u8 needs { std.sys.Host, Posix } fails { std.sys.IoError, std.json.Bad } {
     let verb = args[0].clone()
-    if verb == "focus" {
-        if focus(args[1])? is .Some(w) { std.sys.Stdio.write_out("${w.address}\n")?; return 0 }
-        return 1
-    }
     let count = input_count(verb)
     if verb == "scroll" {
         let delta = std.num.parse_i64(args[1]) ?? 0
@@ -132,21 +128,20 @@ priv fn interact(args: std.Vec<str>) -> u8 needs { std.sys.Host, Posix, Native, 
         target = focus(args[count + 2])?
         if target is .None { return 1 }
     }
-    if verb == "type" || verb == "key" || verb == "scroll" {
-        if !verified(target, verb == "scroll")? { std.sys.Stdio.eprintln("Target lost focus, moved or is obscured"); return 1 }
-        if verb == "scroll" { return pointer("scroll", 0, std.num.parse_i64(args[1]) ?? 0)? }
-        return keyboard(verb, args[1])?
+    if verb == "scroll" {
+        if !verified(target, true)? { std.sys.Stdio.eprintln("Target lost focus, moved or is obscured"); return 1 }
+        return pointer(fd, "scroll", 0, std.num.parse_i64(args[1]) ?? 0)?
     }
     let .Some(p) = coordinates(args, 1, target) else { return 2 }
     let end: std.Option<Point> = if verb == "drag" { coordinates(args, 3, target) } else { .Some(p) }
     let .Some(q) = end else { return 2 }
-    if move_to(p.x, p.y)? != 0 { return 1 }
+    if move_to(fd, p.x, p.y)? != 0 { return 1 }
     if !verified(target, true)? { std.sys.Stdio.eprintln("Target lost focus, moved or is obscured"); return 1 }
     if verb == "move" { return 0 }
-    if verb == "drag" { return drag(p, q, target)? }
+    if verb == "drag" { return drag(fd, p, q, target)? }
     let final = cursor()?
     if final.x != p.x || final.y != p.y { std.sys.Stdio.eprintln("Pointer moved; not clicking"); return 1 }
-    pointer("click", 0, 0)?
+    pointer(fd, "click", 0, 0)?
 }
 
 priv fn input_count(verb: str) -> u64 {

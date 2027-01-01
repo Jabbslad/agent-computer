@@ -40,6 +40,7 @@ priv fn screenshot(dir: str, args: std.Vec<str>, first: u64) -> u8 needs { std.s
     let cmd: std.Vec<str> = ["grim"]
     let geometry = ""
     let output = ""
+    let window = ""
     let factor: f64 = 1.0
     let destination = ""
     let target = false
@@ -74,23 +75,46 @@ priv fn screenshot(dir: str, args: std.Vec<str>, first: u64) -> u8 needs { std.s
             geometry = crop(value)
             if geometry.is_empty() { return 2 }
         } else if option == "--window" {
-            geometry = window_box(value, clients()?, monitors()?)
-            if geometry.is_empty() {
-                std.sys.Stdio.eprintln("Expected one visible window of that class")
-                return 1
-            }
+            window = value
         } else { return 2 }
     }
-    if geometry != "" { cmd.push("-g"); cmd.push(geometry.clone()) }
     let screens = monitors()?
+    let surface: std.Option<Window> = .None
+    let handle: u32 = 0
+    if window != "" {
+        let windows = clients()?
+        let .Some(w) = visible_window(window, windows, screens) else {
+            std.sys.Stdio.eprintln("Expected one visible window of that class or address")
+            return 1
+        }
+        if first == 1 {
+            handle = export_handle(w.address, windows)
+            if handle == 0 { std.sys.Stdio.eprintln("No unique export handle"); return 1 }
+            surface = .Some(w)
+        } else {
+            // Foreground inspection remains limited to pixels already on screen.
+            geometry = "${w.at[0]},${w.at[1]} ${w.size[0]}x${w.size[1]}"
+        }
+    }
+    if geometry != "" { cmd.push("-g"); cmd.push(geometry.clone()) }
     let native = first == 1 && screens.len() == 1 && screens[0].x == 0 && screens[0].y == 0 && screens[0].scale == 1.0 && (output == "" || screens[0].name == output)
     let (pid, nonce) = std.sys.Fs.temp_seed("agent-shot")
     let file = if destination == "" { "$dir/agent-shot-$pid-$nonce.png" } else { destination }
     if !reserve_output(file) { return 1 }
     cmd.push(file.clone())
-    let captured = native && (native_shot(file, geometry, factor) ?? false)
-    let status: u8 = if captured { 0 } else { run(cmd) ?? 1 }
-    if status != 0 { std.sys.Fs.remove(file)?; return status }
+    let keep = false
+    defer { if !keep { std.sys.Fs.remove(file) ?? () } }
+    let captured = (handle != 0 || native) && (native_shot(file, geometry, factor, handle) ?? false)
+    if surface is .Some(w) {
+        if !captured { std.sys.Stdio.eprintln("Window export failed; refusing to capture unrelated pixels"); return 7 }
+        let current = clients()?
+        let .Some(now) = visible_window(w.address, current, monitors()?) else { return 1 }
+        if now.pid != w.pid || now.class != w.class || now.size != w.size || export_handle(now.address, current) != handle { return 1 }
+    } else if !captured {
+        let status = run(cmd)?
+        if status != 0 { return status }
+    }
+    keep = true
     std.sys.Stdio.write_out("$file\n")?
     0
 }
