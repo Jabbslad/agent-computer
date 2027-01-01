@@ -1,0 +1,41 @@
+namespace computer
+
+// Postconditions are ordinary waits. Never interpret a literal text argument
+// as an option, or execute the action if its postcondition is malformed.
+priv fn postcondition(args: std.Vec<str>) -> u64 {
+    let verb = args[0].clone()
+    let count = input_count(verb)
+    let first: u64 = if verb == "click-at" { 5 } else if verb == "fill" { 3 } else if verb == "clear" || verb == "press" || verb == "focus" { 2 } else if count > 0 { count + 1 } else { return 0 }
+    if args.len() <= first { return 0 }
+    let index = if args[first] == "--window" { first + 2 } else { first }
+    if args.len() > index && args[index].starts_with("--expect-") { index } else { 0 }
+}
+
+priv fn action_steps(args: std.Vec<str>) -> std.Vec<std.Vec<str>> {
+    let i = postcondition(args)
+    if i == 0 { return [args.clone()] }
+    if args.len() < i + 2 { return [] }
+    let kind = args[i].strip_prefix("--expect-") ?? ""
+    let action: std.Vec<str> = []
+    for j in 0..i { action.push(args[j].clone()) }
+    let wait: std.Vec<str> = ["wait", kind.clone(), args[i + 1].clone()]
+    if (kind == "control" || kind == "text") && i >= 4 && args[i - 2] == "--window" && (args[0] != "fill" || i == 5) {
+        wait.push("--window")
+        wait.push(args[i - 1].clone())
+    }
+    let end = if args[args.len() - 1] == "--json" { args.len() - 1 } else { args.len() }
+    if end == i + 4 && args[i + 2] == "--timeout" {
+        wait.push("--timeout")
+        wait.push(args[i + 3].clone())
+    } else if end != i + 2 { return [] }
+    [action, wait]
+}
+
+test "postcondition expansion respects literal data and window scope" {
+    assert postcondition(["type", "--expect-window"]) == 0
+    let steps = action_steps(["fill", "Field", "test", "--window", "dialog", "--expect-text", "test", "--timeout", "500ms", "--json"])
+    assert steps.len() == 2 && steps[0] == ["fill", "Field", "test", "--window", "dialog"]
+    assert steps[1] == ["wait", "text", "test", "--window", "dialog", "--timeout", "500ms"]
+    assert action_steps(["press", "Save", "--expect-gone"]).is_empty()
+    assert action_steps(["click", "1", "2", "--expect-layer", "bar", "--bad"]).is_empty()
+}

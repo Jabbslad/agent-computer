@@ -1,0 +1,85 @@
+namespace checks
+
+// The same test executable runs in the sandbox; no interpreter or actual secrets.
+priv fn probe(args: std.Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    if args[0] == "--connect" && args.len() == 2 {
+        let port = number(args[1], 1, 65535)?
+        let address = std.sys.SocketAddr.localhost(port.to_u16())
+        let fd = std.sys.Net.connect(address, .Some(std.os.Timespec { sec: 1, nsec: 0 })) ?? { return 3 }
+        std.sys.Net.close(move fd)?
+        return 0
+    }
+    check(args[0] == "--probe" && args.len() == 7 && env("HOME") == "/home/agent", "not a sandbox probe")?
+    for key in ["EXA_API_KEY", "SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "HYPRLAND_INSTANCE_SIGNATURE"] {
+        check(std.sys.Env.var(key) is .None, "inherited $key")?
+    }
+    check((std.sys.Fs.stat("/run/agent/wayland-0")?.mode & 0xf000) == 0xc000, "nested display missing")?
+    check(!std.sys.Fs.exists("/dev/dri")?, "direct GPU access")?
+    for i in 1..args.len() { check(!std.sys.Fs.exists(args[i])?, "private path exposed")? }
+    check((std.sys.Fs.read_text("/projects/0/in") ?? "") == "fixture", "read-only grant missing")?
+    // The symlink itself is visible, but its target must not be readable.
+    check(std.sys.Fs.read_link("/projects/0/link")? == args[1], "fixture link missing")?
+    if (try std.sys.Fs.read("/projects/0/link")) is .Ok(_) { check(false, "private symlink target exposed")? }
+    if (try std.sys.Fs.write("/projects/0/in", std.bytes.of_str("bad"))) is .Ok(_) { check(false, "read-only grant writable")? }
+    std.sys.Fs.write("/projects/1/out", std.bytes.of_str("ok"))?
+    check(std.sys.Fs.list("/home/agent")?.is_empty(), "home reused")?
+    std.sys.Fs.write("/home/agent/transient", [])?
+    let interfaces = std.sys.Fs.read_text("/proc/net/dev") ?? ""
+    check(interfaces.contains("lo:") && interfaces.trim().lines().len() == 3, "unexpected network interfaces")?
+    std.sys.Stdio.write_out("restricted\n")?
+    0
+}
+
+@derive(std.Json)
+priv struct Policy { mode: str, network: bool }
+
+priv fn security(binary: str, tmp: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let runner = std.sys.Process.self_path()?
+    let runtime = env("XDG_RUNTIME_DIR")
+    run(Desktop { binary: binary.clone(), name: "", dir: "" }, ["doctor", "--security"])?
+    let ro = "$tmp/ro"
+    let rw = "$tmp/rw"
+    for path in [ro.clone(), rw.clone(), "$tmp/.ssh", "$tmp/browser"] { std.sys.Fs.create_dir(path)? }
+    std.sys.Fs.write("$ro/in", std.bytes.of_str("fixture"))?
+    for path in ["$tmp/.ssh/id_test", "$tmp/browser/Cookies", "$tmp/credential"] {
+        std.sys.Fs.write(path, std.bytes.of_str("synthetic only"))?
+    }
+    std.sys.Fs.symlink("$tmp/.ssh/id_test", "$ro/link")?
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = "${std.sys.Net.local_port(listener)?}"
+    let restricted = desktop(binary, ["--sandbox", "--read-only", ro.clone(), "--read-write", rw.clone()])?
+    errdefer { stop(restricted) ?? () }
+    let policy: Policy = decode(call(restricted, ["permissions", "--json"])?)?
+    check(policy.mode == "sandbox" && !policy.network, "sandbox not active")?
+    let argv: std.Vec<str> = ["run", "--require-sandbox", runner.clone(), "--probe", "$tmp/.ssh/id_test", "$tmp/browser/Cookies", "$tmp/credential", "$runtime/bus", "$runtime/${env("WAYLAND_DISPLAY")}", "/proc/${std.sys.Process.pid()}"]
+    for _i in 0..2 {
+        let cmd = command(restricted, argv)
+        let entries: std.Vec<str> = []
+        for (key, value) in std.sys.Env.vars() {
+            if key != "EXA_API_KEY" { entries.push("$key=$value") }
+        }
+        entries.push("EXA_API_KEY=synthetic-only")
+        cmd.env = .Some(entries)
+        let output = std.sys.Process.run_status(cmd)?
+        check(output.status == std.sys.Exit.Code(0) && output.stdout.trim() == "restricted", "sandbox probe: ${output.stderr}")?
+    }
+    let connect: std.Vec<str> = ["run", "--require-sandbox", runner.clone(), "--connect", port]
+    run(restricted, connect, 3)?
+    check((std.sys.Fs.read_text("$rw/out") ?? "") == "ok" && (std.sys.Fs.read_text("$ro/in") ?? "") == "fixture", "mount access")?
+    run(restricted, ["browser", "--temporary"], 7)?
+    run(restricted, ["launch", "--require-sandbox", "zenity", "--info", "--text=Sandbox", "--timeout=10"])?
+    run(restricted, ["wait", "window", "zenity"])?
+    run(restricted, ["key", "Escape", "--window", "zenity"])?
+    run(restricted, ["wait", "gone", "zenity"])?
+    run(restricted, ["start", "--sandbox", "--network"], 1)?
+    std.sys.Fs.rename(ro, "$tmp/moved")?
+    std.sys.Fs.symlink(tmp, ro)?
+    run(restricted, argv, 7)?
+    stop(restricted)?
+    let online = desktop(binary, ["--sandbox", "--network"])?
+    errdefer { stop(online) ?? () }
+    run(online, connect)?
+    stop(online)?
+    std.sys.Stdio.write_out("Sandbox checks passed\n")?
+}

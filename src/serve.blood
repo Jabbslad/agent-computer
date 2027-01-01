@@ -1,0 +1,101 @@
+namespace computer
+
+// One owner per invocation. Open each device only on its first use, and
+// never reconnect an old plan to a replacement desktop.
+priv linear struct Channels {
+    keys: std.Option<std.os.Fd>
+    mouse: std.Option<std.os.Fd>
+    access: bool
+    handle: u64
+}
+
+priv fn new_channels() -> Channels { Channels { keys: .None, mouse: .None, access: false, handle: 0 } }
+
+priv fn disconnect(move channels: Channels) needs { std.sys.Fs, Events } {
+    let Channels { keys, mouse, access: _, handle } = move channels
+    close_input(move keys)
+    close_input(move mouse)
+    if handle != 0 { Events.unref(handle) }
+}
+
+priv fn connect_inputs(required: Requirements, mut channels: Channels) -> u8 needs { std.sys.Host, Native, Posix, Spi, Events } fails { std.sys.IoError } {
+    defer { let _cancelled = Posix.alarm(0) }
+    if required.keys && channels.keys is .None {
+        let fd = display_socket()?
+        if !(open_keyboard(fd) ?? false) { std.sys.Fs.close_quiet(move fd); return 7 }
+        close_input(std.mem.replace(mut channels.keys, .Some(move fd)))
+    }
+    if required.mouse && channels.mouse is .None {
+        let fd = display_socket()?
+        if !(open_pointer(fd) ?? false) { std.sys.Fs.close_quiet(move fd); return 7 }
+        close_input(std.mem.replace(mut channels.mouse, .Some(move fd)))
+    }
+    if required.access && !channels.access {
+        if Spi.init() != 0 { return 1 }
+        channels.access = true
+    }
+    if required.listen && channels.handle == 0 {
+        channels.handle = Events.new_loop(0, 0)
+        if !listen_access(channels.handle) { return 1 }
+    }
+    0
+}
+
+priv fn observation(args: std.Vec<str>, session: Session, mut channels: Channels) -> u8 needs { std.sys.Host, Native, Posix, Spi, Events, Png, std.mem.Arena, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    defer { let _cancelled = Posix.alarm(0) }
+    let verb = args[0].clone()
+    if !valid_command(verb, args.len() - 1, args) { return 2 }
+    if verb == "screenshot" { return screenshot(session.dir, args, 1)? }
+    if inspect(verb) { return inspect_command(args, 0)? }
+    if connect_inputs(Requirements { access: true }, mut channels)? != 0 { return 1 }
+    Spi.timeout(800, 15000)
+    semantic(args, session.dir, true)?
+}
+
+priv fn serve_request(line: str, session: Session, mut channels: Channels) needs { std.sys.Host, Native, Posix, Spi, Events, Png, std.Unsafe } fails { std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let report = SequenceResult { ok: false, code: 2, completed: 0, failed_step: 0, elapsed_ms: 0 }
+    let output = ""
+    provide { std.mem.Arena, std.sys.Stdio.Capture } {
+        let args: std.Vec<str> = std.json.decode(line) ?? []
+        if !args.is_empty() && (inspect(args[0]) || args[0] == "snapshot" || args[0] == "read" || args[0] == "controls") {
+            report.code = observation(args, session, mut channels) ?? 1
+            if report.code == 0 {
+                output = std.sys.Stdio.Capture.stdout_text() ?? ""
+                report.completed = 1
+            } else { report.failed_step = 1 }
+        } else {
+            let steps: std.Vec<std.Vec<str>> = if args.is_empty() { std.json.decode(line) ?? [] } else { action_steps(args) }
+            let required = preflight(steps, mut report) ?? .None
+            if required is .Some(req) {
+                let code = run_steps(steps, session, req, mut channels, mut report) ?? 1
+                report.code = code
+            }
+        }
+    }
+    report.ok = report.code == 0
+    report.elapsed_ms = (std.sys.Clock.now() - start) / 1000000
+    std.sys.Stdio.write_out("{\"result\":${std.json.encode(report)},\"output\":${std.json.encode(output)}}\n")?
+}
+
+// JSON lines on inherited pipes only. Discard an oversized line in full before
+// accepting the next request, so a suffix can never turn into a second action.
+priv fn serve_commands(session: Session) -> u8 needs { std.sys.Host, Native, Posix, Spi, Events, Png, std.Unsafe } fails { std.sys.IoError } {
+    let channels = new_channels()
+    defer disconnect(move channels)
+    let chunk = std.bytes.Bytes.new()
+    let line = std.bytes.Bytes.new()
+    loop {
+        chunk.clear()
+        if std.sys.Stdio.read_in_max(mut chunk, 8192)? == 0 { return 0 }
+        for i in 0..chunk.len() {
+            let byte = chunk.byte(i)
+            if byte == 10 {
+                if !session_current(session) { std.sys.Stdio.eprintln("Desktop ended or changed"); return 1 }
+                let text = if line.len() > 65536 { "" } else { line.to_str() ?? "" }
+                serve_request(text, session, mut channels)?
+                line.clear()
+            } else if line.len() <= 65536 { line.push_byte(byte) }
+        }
+    }
+}

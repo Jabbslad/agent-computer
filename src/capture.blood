@@ -40,7 +40,7 @@ priv fn next_frame(fd: std.os.Fd, mut b: std.bytes.Bytes) -> u32 needs { std.sys
     }
 }
 
-priv fn native_shot(file: str, box: str, factor: f64, handle: u32) -> bool needs { std.sys.Host, Native, Posix, Png, std.mem.Arena } fails { std.sys.IoError, std.Malformed } {
+priv fn native_shot(file: str, box: str, factor: f64, handle: u32, probe: std.Option<Probe> = .None) -> bool needs { std.sys.Host, Native, Posix, Png, std.mem.Arena } fails { std.sys.IoError, std.Malformed } {
     let fd = display_socket()?
     defer std.sys.Fs.close_quiet(move fd)
     // A vanished toplevel can receive no frame event. Time out reads instead
@@ -98,6 +98,25 @@ priv fn native_shot(file: str, box: str, factor: f64, handle: u32) -> bool needs
     let w = (width.to_f64() * factor + 0.5).to_u64()
     let h = (height.to_f64() * factor + 0.5).to_u64()
     if w == 0 || h == 0 || w * h > 67108864 { return false }
+    if probe is .Some(check) {
+        if check.image.width != w || check.image.height != h { return false }
+        // Sample exactly as the PNG encoder below, without writing another image.
+        if check.x >= w || check.y >= h { return false }
+        for y in check.y.saturating_sub(8)..check.y + 9 {
+            if y >= h { break }
+            let sy = y * height.to_u64() / h
+            let line = (if invert { height.to_u64() - 1 - sy } else { sy }) * stride.to_u64()
+            for x in check.x.saturating_sub(8)..check.x + 9 {
+                if x >= w { break }
+                let at = line + 4 * (x * width.to_u64() / w)
+                let old = (y * w + x) * 4
+                for c in 0..3 {
+                    if pixels[at + (if fmt <= 1 { 2 - c } else { c })] != check.image.pixels.byte(old + c) { return false }
+                }
+            }
+        }
+        return true
+    }
     let format: u32 = if fmt <= 1 { 18 } else { 2 } // BGR or RGB; captures are opaque
     if !invert && w == width.to_u64() && h == height.to_u64() && stride == width * 4 {
         // Compact opaque pixels in place; the destination never overtakes the source.

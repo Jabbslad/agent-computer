@@ -15,6 +15,7 @@ priv fn valid_step(step: std.Vec<str>) -> bool needs { Native, std.mem.Arena } f
         return step.len() >= first && step[1] != "" && filters(step, first) is .Some(_)
     }
     if !valid_command(verb, step.len() - 1, step) { return false }
+    if verb == "click-at" { return coordinates(step, 1, .None) is .Some(_) }
     if verb == "focus" { return true }
     if verb == "key" {
         let parts = chord(step[1])
@@ -39,7 +40,7 @@ priv fn close_input(move connection: std.Option<std.os.Fd>) needs { std.sys.Fs }
     if move connection is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
 }
 
-priv fn step_code(step: std.Vec<str>, session: Session, keys: std.Option<std.os.Fd>, mouse: std.Option<std.os.Fd>, handle: u64) -> u8 needs { std.sys.Host, Spi, Events, Posix, Native, std.mem.Arena, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn step_code(step: std.Vec<str>, session: Session, keys: std.Option<std.os.Fd>, mouse: std.Option<std.os.Fd>, handle: u64) -> u8 needs { std.sys.Host, Spi, Events, Posix, Native, Png, std.mem.Arena, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     // A later wait must not inherit an earlier input operation's alarm.
     defer { let _cancelled = Posix.alarm(0) }
     let verb = step[0].clone()
@@ -59,47 +60,54 @@ priv fn step_code(step: std.Vec<str>, session: Session, keys: std.Option<std.os.
         return semantic(step, session.dir, true)?
     }
     let .Some(fd) = mouse else { return 7 }
+    if verb == "click-at" { return click_at(fd, step, session.dir)? }
     pointer_input(fd, step)?
 }
 
-priv fn execute_plan(steps: std.Vec<std.Vec<str>>, spec: Desktop, mut report: SequenceResult) -> u8 needs { std.sys.Host, Spi, Events, Posix, Native, std.mem.Arena, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
-    if steps.is_empty() || steps.len() > 64 { return 2 }
-    let needs_keys = false
-    let needs_pointer = false
-    let access = false
-    let listen = false
+@derive(Copy)
+priv struct Requirements { keys: bool = false, mouse: bool = false, access: bool = false, listen: bool = false }
+
+priv fn preflight(steps: std.Vec<std.Vec<str>>, mut report: SequenceResult) -> std.Option<Requirements> needs { Native, std.mem.Arena } fails { std.Malformed } {
+    if steps.is_empty() || steps.len() > 64 { return .None }
+    let required = Requirements {}
     for i in 0..steps.len() {
         let step = steps[i].clone()
-        if !valid_step(step)? { report.failed_step = i + 1; return 2 }
+        if !valid_step(step)? { report.failed_step = i + 1; return .None }
         let verb = step[0].clone()
-        if verb == "key" || verb == "type" { needs_keys = true }
-        else if input_count(verb) != 0 { needs_pointer = true }
-        if semantic_command(verb) { access = true }
+        if verb == "key" || verb == "type" { required.keys = true }
+        else if input_count(verb) != 0 || verb == "click-at" { required.mouse = true }
+        if semantic_command(verb) { required.access = true }
         if (verb == "expect" || verb == "wait") && (step[1] == "control" || step[1] == "text") {
-            access = true
-            if verb == "wait" { listen = true }
+            required.access = true
+            if verb == "wait" { required.listen = true }
         }
     }
+    .Some(required)
+}
+
+priv fn execute_plan(steps: std.Vec<std.Vec<str>>, spec: Desktop, mut report: SequenceResult) -> u8 needs { std.sys.Host, Spi, Events, Posix, Native, Png, std.mem.Arena, std.Unsafe } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+    let .Some(required) = preflight(steps, mut report)? else { return 2 }
     if start(spec)? != 0 { return 1 }
     let .Some(session) = load_session(spec.dir)? else { return 1 }
     enter(session)?
-    let keys: std.Option<std.os.Fd> = if needs_keys { .Some(display_socket()?) } else { .None }
-    defer close_input(move keys)
-    let mouse: std.Option<std.os.Fd> = if needs_pointer { .Some(display_socket()?) } else { .None }
-    defer close_input(move mouse)
-    if keys is .Some(fd) && !open_keyboard(fd)? { return 7 }
-    if mouse is .Some(fd) && !open_pointer(fd)? { return 7 }
-    let _cancelled = Posix.alarm(0)
-    if access && Spi.init() != 0 { return 1 }
-    // One callback lifetime for the whole invocation, including repeated waits.
-    let handle = if listen { Events.new_loop(0, 0) } else { 0 }
-    defer { if listen { Events.unref(handle) } }
-    if listen && !listen_access(handle) { return 1 }
+    let channels = new_channels()
+    defer disconnect(move channels)
+    run_steps(steps, session, required, mut channels, mut report)?
+}
+
+priv fn session_current(session: Session) -> bool needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text("${session.dir}/session") ?? { return false }
+    let fields = raw.lines()
+    fields.len() >= 3 && fields[0] == session.display && fields[1] == session.instance && fields[2] == session.bus
+}
+
+priv fn run_steps(steps: std.Vec<std.Vec<str>>, session: Session, required: Requirements, mut channels: Channels, mut report: SequenceResult) -> u8 needs { std.sys.Host, Spi, Events, Posix, Native, Png, std.mem.Arena, std.Unsafe } fails { std.sys.IoError } {
+    let setup = connect_inputs(required, mut channels)?
+    if setup != 0 { return setup }
     for step in steps {
         report.failed_step = report.completed + 1
-        let fields = std.sys.Fs.read_text("${spec.dir}/session")?.lines()
-        if fields.len() < 3 || fields[0] != session.display || fields[1] != session.instance || fields[2] != session.bus { return 1 }
-        let code = step_code(step, session, keys, mouse, handle) ?? 1
+        if !session_current(session) { return 1 }
+        let code = step_code(step, session, channels.keys, channels.mouse, channels.handle) ?? 1
         if code != 0 { return code }
         report.completed += 1
     }
@@ -107,7 +115,7 @@ priv fn execute_plan(steps: std.Vec<std.Vec<str>>, spec: Desktop, mut report: Se
     0
 }
 
-priv fn sequence(args: std.Vec<str>, spec: Desktop) -> u8 needs { std.sys.Host, Spi, Events, Posix, Native, std.mem.Arena, std.Unsafe } fails { std.sys.IoError } {
+priv fn sequence(args: std.Vec<str>, spec: Desktop) -> u8 needs { std.sys.Host, Spi, Events, Posix, Native, Png, std.mem.Arena, std.Unsafe } fails { std.sys.IoError } {
     let started = std.sys.Clock.now()
     let report = SequenceResult { ok: false, code: 2, completed: 0, failed_step: 0, elapsed_ms: 0 }
     if args.len() == 2 || (args.len() == 3 && args[2] == "--json") {

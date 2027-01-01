@@ -14,13 +14,37 @@ jobs:
           persist-credentials: false
       - uses: cachix/install-nix-action@v31
       - run: nix flake check --print-build-logs
-      - name: Verify reproducibility and CLI schema
+      - name: Verify reproducibility and release version
         run: |
           nix build --no-link --rebuild
-          nix run . -- --version --json | jq -e '.schema == 1 and .foreground_input == false'
           if [[ $GITHUB_REF == refs/tags/v* ]]; then
             test "$(nix run . -- --version)" = "agent-computer ${GITHUB_REF_NAME#v}"
           fi
+      - name: Build and smoke-test a native Linux archive outside the Nix store
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang lld libatspi2.0-dev libglib2.0-dev libxkbcommon-dev libpng-dev at-spi2-core
+          archive=$(nix build --no-link --print-out-paths .#default.bloodArchive)
+          export XDG_RUNTIME_DIR="$RUNNER_TEMP/runtime"
+          mkdir -m700 "$RUNNER_TEMP/blood" "$XDG_RUNTIME_DIR"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/blood"
+          export BLOOD="$RUNNER_TEMP/blood/blood" BLOOD_CPU=generic
+          make agent-computer agent-computer-tests
+          strip agent-computer
+          if readelf -a agent-computer | grep -F '/nix/store/'; then exit 1; fi
+          version=$(nix run . -- --version)
+          ./agent-computer-tests smoke ./agent-computer "${version#agent-computer }"
+          make archive SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          sha256sum -c agent-computer-linux-*.tar.gz.sha256
+          tar -xzf agent-computer-linux-*.tar.gz -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/agent-computer-linux-$(uname -m)"
+          make install-prebuilt PREFIX="$RUNNER_TEMP/stage"
+          "$GITHUB_WORKSPACE/agent-computer-tests" smoke "$RUNNER_TEMP/stage/bin/agent-computer" "${version#agent-computer }"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ runner.arch }}
+          path: agent-computer-linux-*.tar.gz*
+          if-no-files-found: error
   release:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
@@ -28,10 +52,20 @@ jobs:
     permissions:
       contents: write
     steps:
-      - name: Publish verified source release
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: linux-*
+          merge-multiple: true
+      - name: Publish verified Linux archives
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 ||
-            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+          for arch in x86_64 aarch64; do
+            sha256sum -c "agent-computer-linux-$arch.tar.gz.sha256"
+          done
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" agent-computer-linux-*.tar.gz* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes agent-computer-linux-*.tar.gz*
+          fi

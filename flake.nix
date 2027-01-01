@@ -25,10 +25,9 @@
         {
           tests = pkgs.mkShellNoCC {
             packages = with pkgs; [
-              python3
+              self.packages.${system}.default.testRunner
               zenity
               wl-clipboard
-              time
               libxkbcommon
             ];
           };

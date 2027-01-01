@@ -1,4 +1,6 @@
 /agent-computer
+/agent-computer-tests
+/agent-computer-linux-*.tar.gz*
 /.blood/
 /result
 /result-*

@@ -108,8 +108,12 @@ priv fn screenshot(dir: str, args: std.Vec<str>, first: u64) -> u8 needs { std.s
     if surface is .Some(w) {
         if !captured { std.sys.Stdio.eprintln("Window export failed; refusing to capture unrelated pixels"); return 7 }
         let current = clients()?
-        let .Some(now) = visible_window(w.address, current, monitors()?) else { return 1 }
+        let outputs = monitors()?
+        let .Some(now) = visible_window(w.address, current, outputs) else { return 1 }
         if now.pid != w.pid || now.class != w.class || now.size != w.size || export_handle(now.address, current) != handle { return 1 }
+        if outputs.len() == 1 && screens.len() == 1 && screens[0].scale == outputs[0].scale && now.at == w.at && now.title == w.title {
+            remember_shot(dir, file, w, outputs[0], factor)?
+        }
     } else if !captured {
         let status = run(cmd)?
         if status != 0 { return status }

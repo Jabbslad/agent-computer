@@ -1,0 +1,82 @@
+namespace checks
+
+priv fn app(d: Desktop, tmp: str, program: str, args: std.Vec<str>) needs { std.sys.Host } fails { std.sys.IoError } {
+    let cmd: std.Vec<str> = ["launch", "env", "HOME=$tmp", "XDG_CONFIG_HOME=$tmp/config", "XDG_CACHE_HOME=$tmp/cache", "XDG_DATA_HOME=$tmp/data", executable(program)?]
+    for arg in args { cmd.push(arg.clone()) }
+    run(d, cmd)?
+}
+
+priv fn app_window(d: Desktop, name: str, tmp: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    run(d, ["wait", "window", name.clone(), "--timeout", "15s"])?
+    run(d, ["focus", name.clone(), "--expect-focused", name.clone()])?
+    run(d, ["screenshot", "--window", name.clone(), "--out", "$tmp/app.png"])?
+    png("$tmp/app.png")?
+}
+
+priv fn browser(d: Desktop, tmp: str, firefox: bool) needs { std.sys.Host } fails { std.sys.IoError } {
+    let engine = if firefox { "firefox" } else { "chromium" }
+    let profile = "${env("XDG_RUNTIME_DIR")}/agent-browser-$engine-${d.name}"
+    let options: std.Vec<str> = ["browser", "--temporary"]
+    if firefox { options.push("--firefox") }
+    let close = options.clone()
+    close.push("--stop")
+    options.push("about:blank")
+    run(d, options)?
+    errdefer { run(d, close) ?? () }
+    let deadline = std.sys.Clock.now() + 20000000000
+    let address = ""
+    while address == "" {
+        for w in windows(d)? {
+            let class = std.text.ascii_lower_str(w.class)
+            let match_app = if firefox { class.contains("firefox") } else { class.contains("chromium") || class.contains("chrome") }
+            if match_app { address = w.address.clone(); break }
+        }
+        check(std.sys.Clock.now() < deadline, "browser failed to map")?
+        if address == "" { std.sys.Clock.sleep(std.time.millis(100)) }
+    }
+    check(std.sys.Fs.stat(profile)?.kind == std.sys.FileKind.Dir, "temporary profile missing")?
+    app_window(d, address, tmp)?
+    run(d, close)?
+    check(!std.sys.Fs.exists(profile)?, "temporary profile not removed")?
+}
+
+priv fn compatibility(binary: str, name: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let fixture = std.test.TempDir.new_in("/tmp", "compat")?
+    defer std.test.TempDir.close_quiet(move fixture)
+    let tmp = fixture.path()
+    let d = desktop(binary)?
+    errdefer { stop(d) ?? () }
+    if name == "ghostty" {
+        app(d, tmp, name, ["--gtk-single-instance=false", "-e", "sleep", "30"])?
+        app_window(d, "com.mitchellh.ghostty", tmp)?
+    } else if name == "gtk4" {
+        app(d, tmp, "zenity", ["--entry", "--text=Field", "--timeout=30"])?
+        app_window(d, "zenity", tmp)?
+        run(d, ["wait", "control", "Field", "--window", "zenity"])?
+        run(d, ["fill", "Field", "test", "--window", "zenity", "--expect-text", "test"])?
+        run(d, ["key", "Escape", "--window", "zenity", "--expect-gone", "zenity"])?
+    } else if name == "fuzzel" {
+        app(d, tmp, name, ["--dmenu", "--prompt-only=Check: "])?
+        run(d, ["wait", "layer", "launcher"])?
+        run(d, ["key", "Escape"])?
+        run(d, ["wait", "layer", "launcher", "--not"])?
+    } else if name == "quickshell" {
+        // A declarative Qt 6 surface, not a notification server or hardware controller.
+        let qml = "$tmp/shell.qml"
+        let data = "import QtQuick\nimport Quickshell\nimport Quickshell.Wayland\nPanelWindow {\n WlrLayershell.namespace: \"agent-test\"\n anchors { top: true; left: true; right: true }\n implicitHeight: 32\n color: \"#244166\"\n Text { text: \"Qt Quick\"; color: \"white\" }\n}\n"
+        std.sys.Fs.write(qml, std.bytes.of_str(data))?
+        app(d, tmp, "qs", ["-p", qml.clone()])?
+        run(d, ["wait", "layer", "agent-test"])?
+        run(d, ["screenshot", "--region", "0,0,128,32", "--out", "$tmp/layer.png"])?
+        png("$tmp/layer.png", 128, 32)?
+        run(d, ["run", "qs", "-p", qml, "kill"])?
+        run(d, ["wait", "layer", "agent-test", "--not"])?
+    } else if name == "electron" {
+        std.sys.Fs.write("$tmp/page.html", std.bytes.of_str("<title>Agent fixture</title><input autofocus>"))?
+        app(d, tmp, name, ["--ozone-platform=wayland", "--user-data-dir=$tmp/profile", "file://$tmp/page.html"])?
+        app_window(d, "electron", tmp)?
+    } else if name == "chrome" || name == "firefox" { browser(d, tmp, name == "firefox")? }
+    else { check(false, "unknown app $name")? }
+    stop(d)?
+    std.sys.Stdio.write_out("$name: passed\n")?
+}

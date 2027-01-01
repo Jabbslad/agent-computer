@@ -1,0 +1,139 @@
+namespace checks
+
+@derive(std.Json)
+priv struct Summary {
+    class: str, address: str, title: str, at: std.Vec<i64>, size: std.Vec<i64>,
+    focusHistoryID: i64, visible: bool, workspace: str
+}
+@derive(std.Json)
+priv struct Control { id: u64, states: std.Vec<str> }
+@derive(std.Json)
+priv struct Row { control: Control }
+@derive(std.Json, Copy)
+priv struct Report { ok: bool, code: u8, completed: u64, failed_step: u64 }
+@derive(std.Json, Copy)
+priv struct Comparison { changed: u64 }
+
+priv fn input_field(d: Desktop) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let data = call(d, ["snapshot", "--interactive", "--json", "--window", "zenity"])?
+    let id = ""
+    for line in data.lines() {
+        let row: Row = decode(line)?
+        if row.control.states.contains("editable") {
+            check(id == "", "ambiguous editable field")?
+            id = "${row.control.id}"
+        }
+    }
+    check(id != "", "missing editable field")?
+    id
+}
+
+priv fn sequences(d: Desktop, id: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let steps: std.Vec<std.Vec<str>> = [
+        ["fill", id.clone(), "first"], ["key", "ctrl+a", "--window", "zenity"],
+        ["type", "second", "--window", "zenity"], ["wait", "text", "second", "--window", "zenity"],
+        ["key", "ctrl+a", "--window", "zenity"], ["type", "final", "--window", "zenity"],
+        ["wait", "text", "final", "--window", "zenity"], ["expect", "focused", "zenity"]]
+    let input = std.json.encode(steps)
+    let child = std.sys.spawn_stdin(command(d, ["sequence", "-", "--json"]))?
+    child.write_all(input) catch { e => { std.sys.PipeChild.abort(move child); fail e } }
+    let reply = std.sys.PipeChild.close(move child)?
+    let report: Report = decode(reply.stdout)?
+    check(reply.status == std.sys.Exit.Code(0) && report.ok && report.completed == steps.len(), "stdin sequence")?
+    let cases: std.Vec<(std.Vec<std.Vec<str>>, u8, u64)> = [
+        ([["clear", "Field"], ["launch", "true"]], 2, 0),
+        ([["expect", "focused", "zenity"], ["expect", "window", "absent"], ["clear", "Field"]], 3, 1),
+        ([["wait", "control", "absent", "--timeout", "100ms"], ["clear", "Field"]], 5, 0)]
+    for (plan, code, completed) in cases {
+        let failure: Report = decode(call(d, ["sequence", std.json.encode(plan), "--json"], code)?)?
+        check(!failure.ok && failure.completed == completed && failure.code == code, "fail-fast sequence")?
+        run(d, ["expect", "text", "final", "--window", "zenity"])?
+    }
+    run(d, ["--foreground", "sequence", input], 2)?
+}
+
+priv fn changes(binary: str, before: str, after: str) -> u64 needs { std.sys.Host } fails { std.sys.IoError } {
+    let cli = Desktop { binary: binary.clone(), name: "", dir: "" }
+    let report: Comparison = decode(call(cli, ["compare", before.clone(), after.clone(), "--max-percent", "100"])?)?
+    report.changed
+}
+
+priv fn overlap(d: Desktop, w: Window, tmp: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let image = "$tmp/test.png"
+    run(d, ["screenshot", "--window", "zenity", "--out", image.clone()])?
+    check((std.sys.Fs.stat(image)?.mode & 0o777) == 0o600, "screenshot permissions")?
+    check(changes(d.binary, image, image)? == 0, "identical image mismatch")?
+    run(d, ["screenshot", "--out", image.clone()], 1)?
+    run(d, ["launch", "zenity", "--info", "--title=Cover", "--text=Overlapping dialog", "--timeout=30"])?
+    run(d, ["wait", "control", "Overlapping dialog"])?
+    let cover = for item in windows(d)? { if item.title == "Cover" { break item.address.clone() } } else { "" }
+    check(cover != "", "overlay not found")?
+    run(d, ["focus", cover.clone()])?
+    run(d, ["click-at", "80", "200", "--shot", image.clone()], 3)?
+    run(d, ["screenshot", "--window", "zenity", "--out", "$tmp/ambiguous.png"], 1)?
+    check(!std.sys.Fs.exists("$tmp/ambiguous.png")?, "ambiguous capture wrote a file")?
+    let box = "${w.at[0]},${w.at[1]},${w.size[0]},${w.size[1]}"
+    run(d, ["screenshot", "--region", box, "--out", "$tmp/visible.png"])?
+    run(d, ["screenshot", "--window", w.address.clone(), "--out", "$tmp/behind.png"])?
+    run(d, ["expect", "focused", cover.clone()])?
+    check(changes(d.binary, image, "$tmp/behind.png")? < changes(d.binary, image, "$tmp/visible.png")?, "window capture included overlay")?
+    run(d, ["key", "Escape", "--window", cover.clone()])?
+    run(d, ["wait", "gone", cover])?
+}
+
+priv fn gui(binary: str, tmp: str, repeat: u64) needs { std.sys.Host } fails { std.sys.IoError } {
+    let one = desktop(binary)?
+    errdefer { stop(one) ?? () }
+    let two = desktop(binary)?
+    errdefer { stop(two) ?? () }
+    run(one, ["run", "--require-sandbox", "true"], 6)?
+    for d in [one.clone(), two.clone()] { run(d, ["launch", "wl-copy", "--foreground", d.name.clone()])? }
+    for d in [one.clone(), two.clone()] { check(call(d, ["run", "wl-paste", "-n"])? == d.name, "clipboard isolation")? }
+    let launch: std.Vec<str> = ["launch", "zenity", "--entry", "--title=Live check", "--text=Field", "--ok-label=Finish", "--timeout=120"]
+    run(one, launch)?
+    run(one, ["wait", "window", "zenity", "--timeout", "10s"])?
+    run(one, ["focus", "zenity"])?
+    run(one, ["expect", "focused", "zenity"])?
+    run(one, ["wait", "focused", "zenity", "--timeout", "1s"])?
+    let full = windows(one)?
+    let compact: std.Vec<Summary> = decode(call(one, ["windows", "--compact"])?)?
+    check(full.len() == 1 && compact.len() == 1, "unexpected window count")?
+    let w = full[0].clone()
+    let c = compact[0].clone()
+    check(c.address == w.address && c.class == w.class && c.title == w.title && c.at == w.at && c.size == w.size && c.focusHistoryID == w.focusHistoryID && c.workspace == w.workspace.name && c.visible, "compact window mismatch")?
+    check(call(two, ["windows", "--compact"])? == "[]", "other display not empty")?
+    run(two, ["expect", "window", "zenity", "--not"])?
+    run(one, ["wait", "control", "Finish", "--window", "zenity"])?
+    let id = input_field(one)?
+    check(call(one, ["snapshot", "--window", "zenity", "--diff"])?.is_empty(), "unexpected snapshot change")?
+    for i in 0..repeat {
+        let text = "check-$i-done"
+        run(one, ["fill", id.clone(), "sample"])?
+        run(one, ["key", "ctrl+a", "--window", "zenity"])?
+        run(one, ["type", text.clone(), "--window", "zenity"])?
+        run(one, ["wait", "text", text.clone(), "--window", "zenity"])?
+        verify_field(one, "Field", text)?
+        run(two, ["expect", "text", text, "--not"])?
+    }
+    std.sys.Stdio.write_out("$repeat verified fill/select/type cycles passed\n")?
+    sequences(one, id)?
+    overlap(one, w, tmp)?
+    run(two, ["resize", "1280", "720", "--scale", "1.25"])?
+    let output = screen(two)?
+    check(output.width == 1280 && output.height == 720 && output.scale == 1.25, "display scaling")?
+    run(two, ["resize", "reset"])?
+    run(one, ["press", "Finish", "--window", "zenity"])?
+    run(one, ["wait", "gone", "zenity"])?
+    run(one, ["fill", id.clone(), "expired"], 3)?
+    run(one, launch)?
+    run(one, ["wait", "control", "Finish", "--window", "zenity"])?
+    run(one, ["fill", id, "expired"], 3)?
+    run(one, ["press", "Finish", "--window", "zenity"])?
+    run(one, ["wait", "gone", "zenity"])?
+    let timeout = call(two, ["wait", "window", "zenity", "--timeout", "100ms", "--json"], 5)?
+    check(timeout.contains("\"status\":\"timeout\""), "missing timeout status")?
+    run(two, ["--foreground", "click", "1", "2"], 2)?
+    stop(two)?
+    stop(one)?
+    std.sys.Stdio.write_out("Desktop, clipboard and GUI checks passed\n")?
+}

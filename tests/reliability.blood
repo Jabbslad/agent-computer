@@ -1,0 +1,108 @@
+namespace checks
+
+@derive(std.Json)
+priv struct Reply { result: Report, output: str }
+
+priv fn line(mut child: std.sys.IoChild, mut pending: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + 10000000000
+    loop {
+        if pending.contains("\n") {
+            let at = pending.find("\n") ?? 0
+            let result = pending[0..at].clone()
+            pending = pending[at + 1..pending.len()].clone()
+            return result
+        }
+        let now = std.sys.Clock.now()
+        check(now < until && pending.len() < 1048576, "response timeout or size limit")?
+        let buf = std.bytes.Bytes.new()
+        check(child.read_stdout_within(mut buf, until - now)? != 0, "unexpected end of stream")?
+        pending.push(buf.to_str() ?? "")
+    }
+}
+
+priv fn request(mut child: std.sys.IoChild, payload: str, code: u8 = 0) -> Reply needs { std.sys.Host } fails { std.sys.IoError } {
+    child.write_all("$payload\n")?
+    let pending = ""
+    let reply: Reply = decode(line(mut child, mut pending)?)?
+    check(reply.result.code == code && reply.result.ok == (code == 0) && pending == "", "unexpected serve response; expected $code, got ${reply.result.code}")?
+    reply
+}
+
+priv fn send(mut child: std.sys.IoChild, args: std.Vec<str>, code: u8 = 0) needs { std.sys.Host } fails { std.sys.IoError } {
+    let _result = request(mut child, std.json.encode(args), code)?
+}
+
+priv fn events(d: Desktop, mut server: std.sys.IoChild) needs { std.sys.Host } fails { std.sys.IoError } {
+    let stream = std.sys.spawn_io(command(d, ["watch", "--accessibility"]), std.sys.SpawnOptions.piped())?
+    defer std.sys.IoChild.abort(move stream)
+    let pending = ""
+    check(line(mut stream, mut pending)? == "{\"event\":\"ready\"}", "event stream readiness")?
+    for i in 0..4 {
+        let text = "disposable-$i"
+        let steps: std.Vec<std.Vec<str>> = [["key", "ctrl+a", "--window", "zenity"], ["type", text.clone(), "--window", "zenity"], ["wait", "text", text.clone(), "--window", "zenity"]]
+        let _done = request(mut server, std.json.encode(steps))?
+        let reply = request(mut server, "[\"read\",\"--window\",\"zenity\"]")?
+        check(reply.output.contains(text), "stale server read")?
+    }
+    for _i in 0..50 {
+        let item = line(mut stream, mut pending)?
+        let allowed = for kind in ["children", "state", "text", "name", "window", "value"] {
+            if item == "{\"event\":\"$kind\"}" { break true }
+        } else { false }
+        check(allowed, "unexpected accessibility payload")?
+        if item == "{\"event\":\"text\"}" { return }
+    }
+    check(false, "no text event")?
+}
+
+priv fn exercise(d: Desktop, tmp: str, mut server: std.sys.IoChild) needs { std.sys.Host } fails { std.sys.IoError } {
+    let _malformed = request(mut server, "{broken", 2)?
+    let _long = request(mut server, "${std.text.repeat(" ", 65537)}[\"press\",\"Cancel\"]", 2)?
+    send(mut server, ["--foreground", "windows"], 2)?
+    send(mut server, ["run", "true"], 2)?
+    let _bad = request(mut server, "[[\"press\",\"Cancel\"],[\"stop\"]]", 2)?
+    let response = request(mut server, "[\"windows\",\"--compact\"]")?
+    let rows: std.Vec<Summary> = decode(response.output)?
+    check(rows.len() == 1 && rows[0].class == "zenity", "wrong private window")?
+    send(mut server, ["expect", "window", "absent"], 3)?
+    send(mut server, ["snapshot", "--window", "zenity", "--json"])?
+    send(mut server, ["type", "wrong", "--expect-text", "no match", "--timeout", "100ms"], 5)?
+    send(mut server, ["clear", "Field", "--window", "zenity"])?
+    events(d, mut server)?
+    let shot = "$tmp/latest.png"
+    send(mut server, ["screenshot", "--window", "zenity", "--out", "$tmp/old.png"])?
+    send(mut server, ["screenshot", "--window", "zenity", "--out", shot.clone()])?
+    send(mut server, ["click-at", "40", "101", "--shot", "$tmp/old.png"], 3)?
+    send(mut server, ["click-at", "99999", "0", "--shot", shot.clone()], 3)?
+    run(d, ["fill", "Field", "ZZZZZZ", "--window", "zenity", "--expect-text", "ZZZZZZ"])?
+    let w = rows[0].clone()
+    run(d, ["screenshot", "--region", "${w.at[0]},${w.at[1]},${w.size[0]},${w.size[1]}", "--out", "$tmp/redraw.png"])?
+    send(mut server, ["click-at", "55", "130", "--shot", shot.clone()], 3)?
+    std.sys.Fs.write(shot, std.sys.Fs.read(shot)?)?
+    run(d, ["click-at", "80", "200", "--shot", shot], 3)?
+    run(d, ["expect", "focused", "zenity"])?
+    let scaled = "$tmp/scaled.png"
+    send(mut server, ["screenshot", "--window", "zenity", "--scale", "0.5", "--out", scaled.clone()])?
+    let click: std.Vec<str> = ["click-at", "40", "101", "--shot", scaled.clone(), "--expect-gone", "zenity"]
+    let reply = request(mut server, std.json.encode(click))?
+    check(reply.result.completed == 2, "missing postcondition")?
+    send(mut server, ["click-at", "40", "101", "--shot", scaled], 3)?
+    for _i in 0..100 {
+        check(request(mut server, "[\"windows\",\"--compact\"]")?.output.trim() == "[]", "server returned stale window")?
+    }
+}
+
+priv fn reliability(binary: str, tmp: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let d = desktop(binary)?
+    errdefer { stop(d) ?? () }
+    run(d, ["launch", "zenity", "--entry", "--title=Reliability", "--text=Field", "--timeout=60"])?
+    run(d, ["wait", "window", "zenity"])?
+    run(d, ["focus", "zenity", "--expect-focused", "zenity"])?
+    run(d, ["wait", "control", "Field", "--window", "zenity"])?
+    let server = std.sys.spawn_io(command(d, ["serve"]), std.sys.SpawnOptions.piped())?
+    exercise(d, tmp, mut server) catch { e => { std.sys.IoChild.abort(move server); fail e } }
+    server.close_stdin()
+    check(std.sys.IoChild.close_exit(move server)? == std.sys.Exit.Code(0), "serve EOF")?
+    stop(d)?
+    std.sys.Stdio.write_out("Persistent requests, verification, redacted events and screenshot guards passed\n")?
+}

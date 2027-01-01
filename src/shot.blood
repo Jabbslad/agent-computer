@@ -1,0 +1,95 @@
+namespace computer
+
+// Only the latest private window capture is actionable. Store the binding in
+// the session directory, not a sidecar next to a user-supplied image.
+@derive(std.Json)
+priv struct Shot {
+    window: Window
+    instance: str
+    device: u64
+    inode: u64
+    changed: i64
+    taken: u64
+    width: u64
+    height: u64
+    screen_width: i64
+    screen_height: i64
+    scale: f64
+    factor: f64
+}
+
+priv struct Probe { x: u64, y: u64, image: Picture }
+
+priv fn remember_shot(dir: str, path: str, w: Window, screen: Monitor, factor: f64) needs { std.sys.Host } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != std.sys.FileKind.File { return }
+    let header = std.sys.Fs.read_exact_at(fd, 0, 24)?
+    let shot = Shot {
+        window: w.clone(), instance: std.os.env("HYPRLAND_INSTANCE_SIGNATURE") ?? "",
+        device: stat.dev, inode: stat.inode, changed: stat.changed.ns, taken: std.sys.Clock.now(),
+        width: std.bytes.load_u32_be(header.view_of(), 16).to_u64(),
+        height: std.bytes.load_u32_be(header.view_of(), 20).to_u64(),
+        screen_width: screen.width, screen_height: screen.height, scale: screen.scale, factor
+    }
+    std.sys.Fs.write_atomic("$dir/last-shot.json", std.json.encode(shot))?
+}
+
+priv fn shot_point(shot: Shot, p: Point, now: u64) -> std.Option<Point> {
+    if now < shot.taken || now - shot.taken > 60000000000 { return .None }
+    if p.x < 0 || p.y < 0 || p.x.to_u64() >= shot.width || p.y.to_u64() >= shot.height { return .None }
+    let w = shot.window.clone()
+    if w.at.len() != 2 || w.size.len() != 2 || shot.width > 32768 || shot.height > 32768 { return .None }
+    for n in w.size { if n < 1 || n > 32768 { return .None } }
+    for n in w.at { if n < -32768 || n > 32768 { return .None } }
+    .Some(Point {
+        x: w.at[0] + ((2 * p.x + 1) * w.size[0]) / (2 * shot.width.to_i64()),
+        y: w.at[1] + ((2 * p.y + 1) * w.size[1]) / (2 * shot.height.to_i64())
+    })
+}
+
+priv fn shot_valid(shot: Shot, path: str, point: Point) -> bool needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad } {
+    let stat = std.sys.Fs.stat(path) ?? { return false }
+    if stat.kind != std.sys.FileKind.File || stat.dev != shot.device || stat.inode != shot.inode || stat.changed.ns != shot.changed { return false }
+    if shot.instance == "" || shot.instance != (std.os.env("HYPRLAND_INSTANCE_SIGNATURE") ?? "") { return false }
+    let screens = monitors()?
+    if screens.len() != 1 || screens[0].width != shot.screen_width || screens[0].height != shot.screen_height || screens[0].scale != shot.scale { return false }
+    let w = shot.window.clone()
+    let windows = clients()?
+    let .Some(current) = visible_window(w.address, windows, screens) else { return false }
+    if current.pid != w.pid || current.class != w.class || current.title != w.title || current.at != w.at || current.size != w.size || current.workspace.id != w.workspace.id { return false }
+    if !current.acceptsInput || !inside(current, point) { return false }
+    for other in windows {
+        if other.address != w.address && other.visible && other.mapped && !other.hidden && inside(other, point) { return false }
+    }
+    let layers: std.Map<str, Output> = std.json.decode(ipc("j/layers")?)?
+    !blocked(layers, .Some(point)) && verified(.Some(w), false)?
+}
+
+priv fn click_at(fd: std.os.Fd, args: std.Vec<str>, dir: str) -> u8 needs { std.sys.Host, Posix, Png, Native, std.mem.Arena } fails { std.sys.IoError, std.json.Bad } {
+    let .Some(pixel) = coordinates(args, 1, .None) else { return 2 }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow("$dir/last-shot.json", 65536) ?? { return 3 }
+    let shot: Shot = std.json.decode_bytes(raw.view_of()) ?? { return 3 }
+    let .Some(p) = shot_point(shot, pixel, std.sys.Clock.now()) else { return 3 }
+    if !shot_valid(shot, args[4], p)? { return 3 }
+    let handle = export_handle(shot.window.address, clients()?)
+    if handle == 0 || !shot.factor.is_finite() || shot.factor <= 0.0 || shot.factor > 2.0 { return 3 }
+    let image = load_png(args[4]) ?? .None
+    let .Some(pic) = image else { return 3 }
+    let probe = Probe { x: pixel.x.to_u64(), y: pixel.y.to_u64(), image: pic }
+    if !(native_shot("", "", shot.factor, handle, .Some(probe)) ?? false) { return 3 }
+    if move_to(fd, p.x, p.y)? != 0 || !shot_valid(shot, args[4], p)? { return 3 }
+    let final = cursor()?
+    if final.x != p.x || final.y != p.y || shot_point(shot, pixel, std.sys.Clock.now()) is .None { return 3 }
+    pointer(fd, "click", 0, 0)?
+}
+
+test "shot pixels map by centre, expire and reject outside coordinates" {
+    let w = Window { class: "app", mapped: true, hidden: false, workspace: Workspace {}, at: [10,20], size: [400,200] }
+    let shot = Shot { window: w, instance: "test", device: 1, inode: 1, changed: 0, taken: 10, width: 200, height: 100, screen_width: 800, screen_height: 600, scale: 1.0, factor: 0.5 }
+    let .Some(p) = shot_point(shot, Point { x: 199, y: 99 }, 11) else { assert false; return }
+    assert p.x == 409 && p.y == 219
+    assert shot_point(shot, Point { x: 200, y: 0 }, 11) is .None
+    assert shot_point(shot, Point { x: 0, y: 0 }, 60000000011) is .None
+}

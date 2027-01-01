@@ -1,0 +1,169 @@
+namespace checks
+
+// Use structured failures, not traps: even a failed check must stop its own desktops.
+priv fn check(ok: bool, reason: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if !ok {
+        std.sys.Stdio.eprintln("Check failed: $reason")
+        fail std.sys.IoError { kind: .Invalid, path: reason.clone() }
+    }
+}
+
+priv fn decode<T: std.Json>(text: str) -> T fails { std.sys.IoError } {
+    std.json.decode(text) ?? { fail std.sys.IoError { kind: .Invalid, path: "invalid JSON response" } }
+}
+
+priv fn env(key: str) -> str needs { std.sys.Env } { std.os.env(key) ?? "" }
+
+priv fn executable(name: str) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let .Some(path) = std.sys.which(name, .AllowScripts) else {
+        std.sys.Stdio.eprintln("Missing executable: $name")
+        fail std.sys.IoError { kind: .NotFound, path: name.clone() }
+    }
+    path
+}
+
+priv struct Desktop { binary: str, name: str, dir: str }
+
+priv fn command(d: Desktop, args: std.Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(d.binary)
+    if d.name != "" {
+        std.sys.arg(mut cmd, "--session")
+        std.sys.arg(mut cmd, d.name)
+    }
+    for arg in args { std.sys.arg(mut cmd, arg) }
+    cmd.timeout_ns = 35000000000
+    cmd
+}
+
+priv fn call(d: Desktop, args: std.Vec<str>, code: u8 = 0) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let reply = std.sys.Process.run_status(command(d, args))?
+    if reply.status != std.sys.Exit.Code(code) {
+        std.sys.Stdio.eprintln(reply.stderr)
+        check(false, "${args[0]}: expected exit $code, got ${reply.status}")?
+    }
+    reply.stdout.trim()
+}
+
+priv fn run(d: Desktop, args: std.Vec<str>, code: u8 = 0) needs { std.sys.Host } fails { std.sys.IoError } {
+    let _output = call(d, args, code)?
+}
+
+@derive(std.Json)
+priv struct Status { state: str, workspace: str, cpu_ns: u64, memory_bytes: u64, tasks: u64, name: str, mode: str }
+
+priv fn status(d: Desktop) -> Status needs { std.sys.Host } fails { std.sys.IoError } {
+    decode(call(d, ["status", "--json"])?)?
+}
+
+priv fn stop(d: Desktop) needs { std.sys.Host } fails { std.sys.IoError } {
+    run(d, ["stop"])?
+    check(!std.sys.Fs.exists(d.dir)?, "runtime directory not removed")?
+}
+
+priv fn desktop(binary: str, options: std.Vec<str> = []) -> Desktop needs { std.sys.Host } fails { std.sys.IoError } {
+    let runtime = env("XDG_RUNTIME_DIR")
+    check(runtime.starts_with("/"), "missing runtime directory")?
+    let (_pid, seed) = std.sys.Fs.temp_seed("desktop-test")
+    let name = "q${std.text.fmt_hex_u64(seed & 0xffffff, 6)}"
+    let dir = "$runtime/a-$name"
+    check(!std.sys.Fs.exists(dir)? && !std.sys.Fs.exists("$dir.policy")?, "test session collision")?
+    let d = Desktop { binary: binary.clone(), name, dir }
+    let args: std.Vec<str> = ["start"]
+    for opt in options { args.push(opt.clone()) }
+    run(d, args)?
+    errdefer { stop(d) ?? () }
+    let state = status(d)?
+    check(state.state == "active" && state.workspace == "agent-${d.name}", "private session startup")?
+    d
+}
+
+@derive(std.Json)
+priv struct Workspace { name: str }
+@derive(std.Json)
+priv struct Window {
+    class: str, address: str, title: str, at: std.Vec<i64>, size: std.Vec<i64>,
+    focusHistoryID: i64, visible: bool, workspace: Workspace
+}
+@derive(std.Json, Copy)
+priv struct Monitor { width: i64, height: i64, scale: f64 }
+
+priv fn windows(d: Desktop) -> std.Vec<Window> needs { std.sys.Host } fails { std.sys.IoError } {
+    decode(call(d, ["windows"])?)?
+}
+
+priv fn screen(d: Desktop) -> Monitor needs { std.sys.Host } fails { std.sys.IoError } {
+    let screens: std.Vec<Monitor> = decode(call(d, ["monitors"])?)?
+    check(screens.len() == 1, "expected one output")?
+    screens[0]
+}
+
+priv fn verify_field(d: Desktop, label: str, text: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let expected: std.Vec<str> = ["text", label.clone(), text.clone()]
+    for line in call(d, ["read", "--window", "zenity"])?.lines() {
+        let row: std.Vec<str> = decode(line)?
+        if row == expected { return }
+    }
+    check(false, "wrong editable field contents")?
+}
+
+priv fn png(path: str, width: i64 = 0, height: i64 = 0) needs { std.sys.Host } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let header = std.sys.Fs.read_exact_at(fd, 0, 24)?
+    check(std.bytes.starts_with(header.view_of(), [137u8, 80, 78, 71, 13, 10, 26, 10]), "invalid PNG")?
+    if width != 0 {
+        check(std.bytes.load_u32_be(header.view_of(), 16).to_i64() == width && std.bytes.load_u32_be(header.view_of(), 20).to_i64() == height, "PNG dimensions")?
+    }
+}
+
+priv fn number(s: str, low: u64, high: u64) -> u64 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n = std.num.parse_u64(s) ?? std.u64.MAX
+    check(n >= low && n <= high, "expected $low..$high")?
+    n
+}
+
+@derive(std.Json)
+priv struct Metadata { version: str, schema: u64, foreground_input: bool, commands: std.Vec<str> }
+
+// No display, session creation or live input needed for package checks.
+priv fn smoke(binary: str, version: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let cli = Desktop { binary: binary.clone(), name: "", dir: "" }
+    check(call(cli, ["--help"])?.contains("click-at"), "CLI usage")?
+    check(call(cli, ["--version"])? == "agent-computer $version", "version mismatch")?
+    let meta: Metadata = decode(call(cli, ["capabilities", "--json"])?)?
+    check(meta.version == version && meta.schema == 1 && !meta.foreground_input && meta.commands.contains("serve"), "CLI schema")?
+    run(cli, ["--session", "../host", "windows"], 2)?
+    run(cli, ["--foreground", "click", "0", "0"], 2)?
+    run(cli, ["--foreground", "serve"], 2)?
+    let failure = call(cli, ["wait", "window", "test", "--timeout", "0s", "--json"], 2)?
+    check(failure.contains("\"status\":\"invalid_arguments\""), "invalid argument status")?
+    std.sys.Stdio.write_out("CLI smoke checks passed\n")?
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() == 0 || args[0] == "--help" {
+            std.sys.Stdio.write_out("agent-computer-tests smoke|live|reliability|compat|benchmark BINARY [OPTIONS]\n")?
+            return 0
+        }
+        if args[0] == "--probe" || args[0] == "--connect" { return probe(args)? }
+        if args.len() < 2 { return 2 }
+        let binary = executable(args[1])?
+        if args[0] == "smoke" && args.len() == 3 { smoke(binary, args[2])?; return 0 }
+        let tmp = std.test.TempDir.new_in("/tmp", "agent-check")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let dir = tmp.path()
+        if args[0] == "live" {
+            if args.len() != 2 && (args.len() != 4 || args[2] != "--repeat") { return 2 }
+            let repeat: u64 = if args.len() == 4 { number(args[3], 1, 100)? } else { 1 }
+            security(binary, dir)?
+            gui(binary, dir, repeat)?
+        } else if args[0] == "reliability" && args.len() == 2 { reliability(binary, dir)? }
+        else if args[0] == "compat" && args.len() > 2 {
+            for i in 2..args.len() { compatibility(binary, args[i])? }
+        } else if args[0] == "benchmark" { benchmark(binary, dir, args)? }
+        else { return 2 }
+        0
+    }
+}

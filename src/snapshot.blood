@@ -154,7 +154,7 @@ priv fn semantic(args: std.Vec<str>, dir: str, connected: bool = false) -> u8 ne
     let .Some(f) = filters(args, first) else { return 2 }
     let _previous = Posix.alarm(15)
     if !connected && Spi.init() != 0 { return 1 }
-    if verb == "read" || verb == "controls" { return scan("", verb == "read", false, 0, f.window)? }
+    if verb == "read" || verb == "controls" { return scan("", verb == "read", false, 0, f.window, connected)? }
     let target = if first > 1 { args[1].clone() } else { "" }
     if first > 1 && target == "" { return 2 }
     let file = "$dir/snapshot.json"
@@ -179,7 +179,7 @@ priv fn semantic(args: std.Vec<str>, dir: str, connected: bool = false) -> u8 ne
             return 3
         }
     }
-    let root = tree_root(scope, verb == "snapshot")
+    let root = tree_root(scope, verb == "snapshot" && !connected)
     if root == 0 { std.sys.Stdio.eprintln("No unique accessible window"); return 3 }
     let queue: std.Vec<u64> = [root]
     defer { for j in 0..queue.len() { Spi.unref(queue[j]) } }

@@ -38,6 +38,19 @@ This installs the binary, user service, and [skill](skills/agent-computer/SKILL.
 hl.bind("SUPER + U", hl.dsp.exec_cmd("agent-computer toggle"))
 ```
 
+## Prebuilt Linux archives (from 1.2)
+
+For a tagged release, download `agent-computer-linux-$(uname -m).tar.gz` and its `.sha256` from the same trusted release. These native Ubuntu 24.04 builds require compatible system libraries and the runtime tools listed above. They are not static binaries. With GNU Make installed, from the download directory:
+
+```sh
+archive=agent-computer-linux-$(uname -m)
+sha256sum -c "$archive.tar.gz.sha256" && tar -xzf "$archive.tar.gz"
+make -C "$archive" install-prebuilt PREFIX="$HOME/.local"
+systemctl --user daemon-reload
+```
+
+Follow the host rule and binding instructions below. The archive contains no compiler or test runner.
+
 ## Other Linux distributions
 
 Install the runtime requirements above and the development libraries for libpng, libxkbcommon, AT-SPI 2 and GLib. Build with GNU Make, [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang and LLD. Blood is only needed at build time.
@@ -70,6 +83,31 @@ agent-computer --help
 
 The desktop survives the agent exiting. `agent-computer stop` closes it and its managed apps; save work first. For startup failures see `journalctl --user -u agent-computer.service -b`. `doctor` doesn't test GPU buffer sharing, verify a keybinding, or guarantee that a particular app supports accessibility.
 
+## Interaction reliability (1.2)
+
+```sh
+agent-computer screenshot --window zenity --scale 0.5 --out dialog.png
+agent-computer click-at 40 101 --shot dialog.png --expect-gone zenity --timeout 3s --json
+agent-computer fill Field Example --window zenity --expect-text Example
+agent-computer watch --accessibility
+```
+
+Choose actual coordinates from the image. `click-at` uses PNG pixels, not desktop coordinates. It accepts only the latest private window shot in the same session, up to 60 seconds old. The binding is stored in the private runtime directory. Replaced or edited files, changed window identity, geometry, title, workspace, output scale, lost focus, overlapping windows, blocking layers or a changed 17×17 patch around the click cause refusal (exit 3). Recapture and inspect instead of forcing the click. The check is conservative, not atomic. Region, output and foreground shots are not actionable.
+
+Append `--expect-text`, `--expect-control`, `--expect-gone`, `--expect-window`, `--expect-focused` or `--expect-layer` and a value to an input, focus, press, fill or clear command. Optional `--timeout 5s` and `--json` follow the value. The CLI validates and executes a two-step sequence. Text/control checks inherit an explicit window. Timeout does not undo the action. `watch --accessibility` streams JSON lines: first `ready`, then `children`, `name`, `state`, `text`, `value` or `window` in the `event` field. It intentionally omits labels and contents. Stop the watcher when finished.
+
+### Persistent requests
+
+`agent-computer --session NAME serve` accepts one newline-terminated JSON request per line on stdin. Each request is an argv array for a sequence action, assertion, `windows`, `monitors`, `layers`, `screenshot`, `controls`, `read` or `snapshot`, or an array of steps as below. Up to 64 KiB per line. Each response is one JSON line with a `result` sequence report and `output` (the observation's normal stdout as a string). Invalid requests do not terminate the session. There is no shell, listening socket, desktop switching, foreground access, app launching or lifecycle management. Input and accessibility connections are reused until EOF. Closing the pipe ends the server, not the desktop.
+
+```sh
+agent-computer serve <<'JSON'
+["windows","--compact"]
+["expect","window","zenity"]
+[["focus","zenity"],["expect","focused","zenity"]]
+JSON
+```
+
 ## Command sequences
 
 `sequence` runs a JSON array of argument arrays in one private session. Pass the JSON directly or use `-` for stdin. Every argument, including a coordinate, is a string.
@@ -85,7 +123,7 @@ agent-computer sequence - --json <<'JSON'
 JSON
 ```
 
-Allowed steps: `focus`, `key`, `type`, `move`, `click`, `drag`, `scroll`, `press`, `fill`, `clear`, `wait` and `expect`. No launch, shell, lifecycle, nested sequence or foreground operations. Put `--session NAME` on the outer command and `--window` on **each** targeted step. A previous focus check does not lock focus. Do not pass credentials or run untrusted plans.
+Allowed steps: `focus`, `key`, `type`, `move`, `click`, `click-at`, `drag`, `scroll`, `press`, `fill`, `clear`, `wait` and `expect`. No launch, shell, lifecycle, nested sequence or foreground operations. Put `--session NAME` on the outer command and `--window` on **each** targeted step. A previous focus check does not lock focus. Do not pass credentials or run untrusted plans.
 
 The CLI checks syntax for all 1–64 steps (64 KiB total) before acting, then checks windows and controls against the live UI. Keyboard, pointer and accessibility connections are reused within that invocation only. The first failure stops execution without undoing completed steps. Success is silent unless `--json` is requested. The report contains `ok`, `code`, `completed`, `failed_step` (one-based; 0 for success or setup failure) and `elapsed_ms`. A preflight error can identify a later step while `completed` remains zero. Use explicit assertions to verify outcomes.
 
@@ -100,14 +138,16 @@ From a checkout, run:
 ```sh
 nix flake check
 nix build --rebuild --no-link
-binary=$(nix build --no-link --print-out-paths)/bin/agent-computer
-nix develop .#tests -c python3 -B tests/live.py "$binary" --repeat 100
-nix develop .#tests -c python3 -B tests/benchmark.py "$binary" --samples 20
+binary=$(nix build --no-link --print-out-paths .#default^out)/bin/agent-computer
+nix develop .#tests -c agent-computer-tests live "$binary" --repeat 100
+nix develop .#tests -c agent-computer-tests reliability "$binary"
+nix develop .#tests -c agent-computer-tests compat "$binary" gtk4 ghostty fuzzel quickshell
+nix develop .#tests -c agent-computer-tests benchmark "$binary" --samples 20
 ```
 
-The last two commands need a live compatible Hyprland session and the host rule. They use random disposable desktops, never the default. The live suite checks synthetic credentials, mount permissions, changed grants, loopback isolation, separate clipboards, GUI interactions and display scaling. It tests specific behaviors, not sandbox completeness. The benchmark measures CLI startup (`--version`), binary size, application readiness, idle service CPU time, window queries, accessibility, typing, pointer movement, dragging and separate region/window/display captures. It reports PNG size, latency, CPU time, separate GNU time RSS samples and raw output sizes. Add `--starts 8` to alternate fresh desktop launches and readiness checks between builds. Byte counts are not model token counts. Pointer tests use identical desktop coordinates in the disposable window; the reference drag is set to the same 16 steps. The benchmark verifies resulting field text, pointer position, selection replacement and PNG dimensions outside the timed intervals. Pass `--baseline /path/to/older/agent-computer` to compare two builds against the same fixture. Both builds must support named sessions; the compact view is measured for the candidate only. The final two rows compare the same five verified operations through separate invocations and a single sequence on the candidate. `--reference PATH` optionally benchmarks a trusted CLI accepting `computer VERB --foreground --json` against the same disposable display. Results are hardware-specific.
+All four suites are native Blood in `tests/`. Nix builds the separate `testRunner` output and exposes it only in the test shell. The runner must be accessible inside Bubblewrap for the sandbox probe. The live commands require a compatible running Hyprland session and the host rule. `reliability` tests JSON pipes, redaction and screenshot clicks. `compat` requires the chosen applications on PATH and also accepts `electron`, `chrome` and `firefox`. Browser checks use temporary profiles and `about:blank`. They use random disposable desktops, never the default. The live suite checks synthetic credentials, mount permissions, changed grants, loopback isolation, separate clipboards, GUI interactions and display scaling. It tests specific behaviors, not sandbox completeness. The benchmark measures CLI startup (`--version`), binary size, application readiness, idle service CPU time, window queries, accessibility, typing, pointer movement, dragging and separate region/window/display captures. It reports PNG size, latency, CPU time, per-child peak RSS via Blood's `std.perf.wait4_rusage` and raw output sizes. Add `--starts 8` to alternate fresh desktop launches and readiness checks between builds. Byte counts are not model token counts. Pointer tests use identical desktop coordinates in the disposable window; the reference drag is set to the same 16 steps. The benchmark verifies resulting field text, pointer position, selection replacement and PNG dimensions outside the timed intervals. Pass `--baseline /path/to/older/agent-computer` to compare two builds against the same fixture. Both builds must support named sessions; the compact view is measured for the candidate only. The final two rows compare the same five verified operations through separate invocations and a single sequence on the candidate. `--reference PATH` optionally benchmarks a trusted CLI accepting `computer VERB --foreground --json` against the same disposable display. Results are hardware-specific.
 
-For releases, match the version in `package.blood`, `src/main.blood` and `nix/package.nix`, check the live suite and push a matching `vX.Y.Z` tag. CI rebuilds on native x86-64 and ARM64 runners, checks the schema, and creates a source release only after both jobs succeed. Hardware-dependent tests are not run on hosted CI.
+For releases, match the version in `package.blood`, `src/main.blood` and `nix/package.nix` and `tests/package.blood`, check the live suites and push a matching `vX.Y.Z` tag. CI rebuilds on native x86-64 and ARM64 runners, checks the schema, smoke-tests the native archives and publishes them with checksums only after both jobs succeed. Hardware-dependent tests are not run on hosted CI.
 
 ## Concurrent desktops (0.9)
 

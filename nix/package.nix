@@ -49,7 +49,12 @@ let
 in
 stdenv.mkDerivation {
   pname = "agent-computer";
-  version = "1.1.0";
+  version = "1.2.0";
+  passthru.bloodArchive = blood;
+  outputs = [
+    "out"
+    "testRunner"
+  ];
   src = ../.;
   buildInputs = libraries;
   nativeBuildInputs = [
@@ -67,10 +72,12 @@ stdenv.mkDerivation {
       --replace-fail 'TOOL_PATH: str = ""' 'TOOL_PATH: str = "${tools}:${at-spi2-core}/libexec"'
     export NIX_LDFLAGS="$NIX_LDFLAGS -rpath ${lib.makeLibraryPath libraries}"
     ../compiler/blood lint
-    make BLOOD=../compiler/blood
+    (cd tests && ../../compiler/blood lint)
+    make BLOOD="$TMPDIR/compiler/blood" agent-computer agent-computer-tests
   '';
   doCheck = true;
   checkPhase = ''
+    (cd tests && ../../compiler/blood test --offline --engine native)
     export XDG_RUNTIME_DIR=$(mktemp -d) XDG_DATA_DIRS=${at-spi2-core}/share
     ${dbus}/bin/dbus-run-session --config-file=${dbus}/share/dbus-1/session.conf -- bash -ec '
       ${at-spi2-core}/libexec/at-spi2-registryd &
@@ -79,20 +86,15 @@ stdenv.mkDerivation {
     '
   '';
   installPhase = ''
+    install -Dm755 agent-computer-tests "$testRunner/bin/agent-computer-tests"
     make install BLOOD=../compiler/blood PREFIX="$out" SPI_DATA=${at-spi2-core}/share
   '';
   doInstallCheck = true;
   installCheckPhase = ''
     # Pure compositor commands must not eagerly load the accessibility stack.
     if patchelf --print-needed $out/bin/agent-computer | grep -q '^libatspi'; then exit 1; fi
-    $out/bin/agent-computer --help
-    test "$($out/bin/agent-computer --version)" = "agent-computer $version"
-    grep -F "version: \"$version\"" package.blood
-    $out/bin/agent-computer capabilities --json | grep -F '"schema":1'
-    if $out/bin/agent-computer --session ../host windows; then exit 1; else test $? = 2; fi
-    if $out/bin/agent-computer --foreground click 0 0; then exit 1; else test $? = 2; fi
-    if $out/bin/agent-computer wait window test --timeout 0s --json >report; then exit 1; else test $? = 2; fi
-    grep -F '"status":"invalid_arguments"' report
+    grep -F "version: \"$version\"" package.blood tests/package.blood
+    "$testRunner/bin/agent-computer-tests" smoke "$out/bin/agent-computer" "$version"
   '';
   meta = {
     mainProgram = "agent-computer";

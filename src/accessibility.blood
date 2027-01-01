@@ -53,8 +53,8 @@ priv fn tree_root(window: str, one_shot: bool) -> u64 needs { Spi, std.sys.Host 
 
 // Search returns 0 for a match, 3 for absence, and 1 for an incomplete tree.
 // Never interpret a failed traversal as proof that something disappeared.
-priv fn scan(target: str, reading: bool, search: bool, deadline: u64, window: str) -> u8 needs { Spi, std.sys.Host } fails { std.sys.IoError } {
-    let root = tree_root(window, !search)
+priv fn scan(target: str, reading: bool, search: bool, deadline: u64, window: str, connected: bool = false) -> u8 needs { Spi, std.sys.Host } fails { std.sys.IoError } {
+    let root = tree_root(window, !search && !connected)
     if root == 0 { return 1 }
     let queue: std.Vec<u64> = [root]
     let at: u64 = 0

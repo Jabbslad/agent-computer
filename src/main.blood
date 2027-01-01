@@ -1,7 +1,7 @@
 namespace computer
 
-priv const VERSION: str = "1.1.0"
-priv const USAGE: str = "agent-computer [--session NAME] COMMAND\n  --version [--json] | capabilities [--json] | doctor [--security] | sessions [--json]\n  start [--sandbox [--network] [--read-only DIR | --read-write DIR]...]\n  permissions [--json] | stop | status [--json] | show | hide | toggle | ask MESSAGE [--wait]\n  [--foreground] windows [--compact] | monitors | layers | screenshot [--region X,Y,W,H | --window CLASS_OR_ADDRESS | --monitor NAME] [--scale N] [--out FILE.png]\n  compare BEFORE.png AFTER.png [--tolerance 0..255] [--ignore X,Y,W,H] [--within X,Y,W,H] [--max-percent N] [--out DIFF.png]\n  record [--duration 2s] [--out FILE.mkv] | frames FILE.mkv [--interval 50ms] [--out NEW_DIR]\n  resize WIDTH HEIGHT [--scale N] | resize reset\n  expect|wait window|gone|focused|layer|control|text VALUE [--not] [--json] [--timeout 5s (wait only)]\n  browser [--firefox] [--temporary] [URL | --stop | --reset]\n  launch|run [--require-sandbox] PROGRAM [ARGS...] | watch | focus CLASS_OR_ADDRESS\n  snapshot [--interactive] [--role ROLE] [--find TEXT] [--diff] [--json] [--window TARGET]\n  controls | read | press NAME_OR_ID | fill NAME_OR_ID TEXT | clear NAME_OR_ID [--window TARGET]\n  sequence JSON_OR_DASH [--json]\n  type TEXT | key [MOD+...]KEY | move X Y | click X Y | drag X1 Y1 X2 Y2 | scroll Y\n  Append --window CLASS_OR_ADDRESS to input commands for verified focus and window-local coordinates.\n"
+priv const VERSION: str = "1.2.0"
+priv const USAGE: str = "agent-computer [--session NAME] COMMAND\n  --version [--json] | capabilities [--json] | doctor [--security] | sessions [--json]\n  start [--sandbox [--network] [--read-only DIR | --read-write DIR]...]\n  permissions [--json] | stop | status [--json] | show | hide | toggle | ask MESSAGE [--wait]\n  [--foreground] windows [--compact] | monitors | layers | screenshot [--region X,Y,W,H | --window CLASS_OR_ADDRESS | --monitor NAME] [--scale N] [--out FILE.png]\n  compare BEFORE.png AFTER.png [--tolerance 0..255] [--ignore X,Y,W,H] [--within X,Y,W,H] [--max-percent N] [--out DIFF.png]\n  record [--duration 2s] [--out FILE.mkv] | frames FILE.mkv [--interval 50ms] [--out NEW_DIR]\n  resize WIDTH HEIGHT [--scale N] | resize reset\n  expect|wait window|gone|focused|layer|control|text VALUE [--not] [--json] [--timeout 5s (wait only)]\n  browser [--firefox] [--temporary] [URL | --stop | --reset]\n  launch|run [--require-sandbox] PROGRAM [ARGS...] | watch | focus CLASS_OR_ADDRESS\n  snapshot [--interactive] [--role ROLE] [--find TEXT] [--diff] [--json] [--window TARGET]\n  controls | read | press NAME_OR_ID | fill NAME_OR_ID TEXT | clear NAME_OR_ID [--window TARGET]\n  sequence JSON_OR_DASH [--json] | serve | watch --accessibility\n  click-at X Y --shot FILE.png\n  Append --expect-{text,control,layer,window,focused,gone} VALUE [--timeout 5s] [--json] to an action.\n  type TEXT | key [MOD+...]KEY | move X Y | click X Y | drag X1 Y1 X2 Y2 | scroll Y\n  Append --window CLASS_OR_ADDRESS to input commands for verified focus and window-local coordinates.\n"
 
 priv fn run(argv: std.Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command(argv)
@@ -50,7 +50,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os
         if verb == "--version" || verb == "capabilities" {
             if n > 1 || (n == 1 && args[1] != "--json") { return 2 }
             let info = Metadata { version: VERSION, schema: 1, compositor: "hyprland", foreground_input: false,
-                commands: ["doctor", "capabilities", "sessions", "start", "stop", "status", "permissions", "show", "hide", "toggle", "ask", "sequence",
+                commands: ["doctor", "capabilities", "sessions", "start", "stop", "status", "permissions", "show", "hide", "toggle", "ask", "sequence", "serve", "click-at",
                     "launch", "run", "windows", "monitors", "layers", "watch", "snapshot", "controls", "read", "expect", "wait", "focus",
                     "press", "fill", "clear", "move", "click", "scroll", "drag", "type", "key", "browser", "screenshot", "compare", "record", "frames", "resize"],
                 bubblewrap: std.sys.which("bwrap", .BinaryOnly) is .Some(_) }
@@ -99,6 +99,12 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os
         if verb == "--desktop" && n == 0 { return desktop(spec)? }
         if verb == "wait" || verb == "expect" { return assertion(args, spec)? }
         if verb == "sequence" { return sequence(args, spec)? }
+        if postcondition(args) != 0 {
+            let steps = action_steps(args)
+            let plan: std.Vec<str> = ["sequence", std.json.encode(steps)]
+            if args[args.len() - 1] == "--json" { plan.push("--json") }
+            return sequence(plan, spec)?
+        }
         if verb == "browser" {
             if std.sys.Fs.exists(policy_path(dir))? { std.sys.Stdio.eprintln("Browser profiles are unavailable in sandbox mode"); return 7 }
             return browser(args, runtime, spec)?
@@ -110,28 +116,20 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os
             let .Some(session) = load_session(dir)? else { std.sys.Stdio.eprintln("No valid private desktop"); return 1 }
             if verb == "launch" || verb == "run" { return launch(spec, session, args)? }
             enter(session)?
+            if verb == "serve" { return serve_commands(session)? }
             if verb == "resize" { return resize(args)? }
             if verb == "record" { return record(dir, args)? }
+            if verb == "watch" && n == 1 { return watch_access()? }
             if verb == "watch" { return watch("$dir/hypr/${session.instance}/.socket2.sock")? }
         }
         if verb == "screenshot" { return screenshot(dir, args, i + 1)? }
-        if verb == "windows" && n == 1 && args[i + 1] == "--compact" {
-            std.sys.Stdio.write_out("${compact_windows(clients()?)}\n")?
-            return 0
-        }
-        if inspect(verb) && n == 0 {
-            let query = if verb == "windows" { "clients" } else { verb }
-            let reply = ipc("j/$query")?
-            if reply.is_empty() { return 1 }
-            std.sys.Stdio.write_out("${reply.trim()}\n")?
-            return 0
-        }
+        if inspect(verb) { return inspect_command(args, i)? }
         if verb == "focus" {
             let .Some(w) = focus(args[1])? else { return 1 }
             std.sys.Stdio.write_out("${w.address}\n")?
             return 0
         }
-        if input_count(verb) != 0 {
+        if input_count(verb) != 0 || verb == "click-at" {
             let fd = display_socket()?
             defer std.sys.Fs.close_quiet(move fd)
             if verb == "type" || verb == "key" {
@@ -139,12 +137,31 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os
                 return keyboard(fd, args)?
             }
             if !open_pointer(fd)? { return 7 }
+            if verb == "click-at" {
+                let code = click_at(fd, args, dir)?
+                if code == 3 { std.sys.Stdio.eprintln("Stale, invalid or obscured shot; capture the focused window again") }
+                return code
+            }
             return pointer_input(fd, args)?
         }
         if semantic_command(verb) { return semantic(args, dir)? }
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
+}
+
+priv fn inspect_command(args: std.Vec<str>, i: u64) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad } {
+    let verb = args[i].clone()
+    if verb == "windows" && args.len() == i + 2 && args[i + 1] == "--compact" {
+        std.sys.Stdio.write_out("${compact_windows(clients()?)}\n")?
+        return 0
+    }
+    if args.len() != i + 1 { return 2 }
+    let query = if verb == "windows" { "clients" } else { verb }
+    let reply = ipc("j/$query")?
+    if reply.is_empty() { return 1 }
+    std.sys.Stdio.write_out("${reply.trim()}\n")?
+    0
 }
 
 @derive(std.Json)
@@ -162,6 +179,9 @@ priv fn semantic_command(verb: str) -> bool {
 }
 
 priv fn valid_command(verb: str, n: u64, args: std.Vec<str>) -> bool {
+    if verb == "watch" && n == 1 { return args[1] == "--accessibility" }
+    if verb == "serve" { return n == 0 }
+    if verb == "click-at" { return n == 4 && args[3] == "--shot" && args[4] != "" }
     if verb == "launch" || verb == "run" { return n > 0 }
     if verb == "windows" && n == 1 { return args[1] == "--compact" }
     if verb == "resize" { return (n == 1 && args[1] == "reset") || n == 2 || n == 4 }

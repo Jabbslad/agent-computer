@@ -5,6 +5,8 @@ namespace computer
 priv extern service Events {
     @c_symbol("ac_event")
     fn event_cb() -> std.ffi.CFn<fn(u64, u64) -> ()>
+    @c_symbol("ac_stream")
+    fn stream_cb() -> std.ffi.CFn<fn(u64, u64) -> ()>
     @c_symbol("ac_tick")
     fn tick_cb() -> std.ffi.CFn<fn(u64) -> i32>
     fn free(kind: u64, value: u64) = "g_boxed_free"
@@ -22,6 +24,34 @@ priv fn event(value: u64, handle: u64) {
         Events.free(Atspi.event_type(symbol(c"atspi_event_get_type")), value)
         Events.quit(handle)
     }
+}
+
+// Emit only fixed categories. Neither text, control names nor the event's
+// application-supplied payload are safe to put in an unattended stream.
+@c_fn("ac_stream")
+priv fn stream_event(value: u64, tag: u64) {
+    provide { std.Unsafe, Spi, Events, std.sys.Host } {
+        Events.free(Atspi.event_type(symbol(c"atspi_event_get_type")), value)
+        let name = match tag {
+            1 => "children", 2 => "text", 3 => "name", 4 => "state", 5 => "value", _ => "window"
+        }
+        std.sys.Stdio.write_out("{\"event\":\"$name\"}\n") ?? { Atspi.quit(1) }
+    }
+}
+
+priv fn watch_access() -> u8 needs { Spi, Events, std.sys.Stdio } fails { std.sys.IoError } {
+    if Spi.init() != 0 { return 1 }
+    let handle = Events.new_loop(0, 0)
+    defer Events.unref(handle)
+    let cb = Events.stream_cb()
+    let fp = symbol(c"atspi_event_listener_register_from_callback")
+    let kinds = [c"object:children-changed", c"object:text-changed", c"object:property-change:accessible-name", c"object:state-changed", c"object:property-change:accessible-value", c"window"]
+    for i in 0..kinds.len() {
+        if Atspi.register(fp, cb, i + 1, 0, kinds[i], 0) == 0 { return 1 }
+    }
+    std.sys.Stdio.write_out("{\"event\":\"ready\"}\n")?
+    Events.run(handle)
+    0
 }
 
 @c_fn("ac_tick")
