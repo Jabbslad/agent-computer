@@ -27,8 +27,11 @@ priv fn crop(value: str) -> str {
     "${v[0]},${v[1]} ${v[2]}x${v[3]}"
 }
 
-priv fn screenshot(dir: str, args: std.Vec<str>, first: u64) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+priv fn screenshot(dir: str, args: std.Vec<str>, first: u64) -> u8 needs { std.sys.Host, Native, Posix, Png, std.mem.Arena } fails { std.sys.IoError, std.json.Bad } {
     let cmd: std.Vec<str> = ["grim"]
+    let geometry = ""
+    let output = ""
+    let factor: f64 = 1.0
     let target = false
     let scaled = false
     let i = first
@@ -40,6 +43,8 @@ priv fn screenshot(dir: str, args: std.Vec<str>, first: u64) -> u8 needs { std.s
         if option == "--scale" {
             if scaled || !scale(value) { return 2 }
             scaled = true
+            factor = std.num.parse_f64(value) ?? 0.0
+            if factor <= 0.0 || factor > 2.0 { return 2 }
             cmd.push("-s")
             cmd.push(value)
             continue
@@ -47,30 +52,30 @@ priv fn screenshot(dir: str, args: std.Vec<str>, first: u64) -> u8 needs { std.s
         if target { return 2 }
         target = true
         if option == "--monitor" {
+            output = value.clone()
             cmd.push("-o")
             cmd.push(value)
         } else if option == "--region" {
-            let box = crop(value)
-            if box.is_empty() { return 2 }
-            cmd.push("-g")
-            cmd.push(box)
+            geometry = crop(value)
+            if geometry.is_empty() { return 2 }
         } else if option == "--window" {
-            let clients: std.Vec<Window> = std.json.decode(capture(["hyprctl", "-j", "clients"])?)?
-            let box = window_box(value, clients, monitors()?)
-            if box.is_empty() {
+            geometry = window_box(value, clients()?, monitors()?)
+            if geometry.is_empty() {
                 std.sys.Stdio.eprintln("Expected one visible window of that class")
                 return 1
             }
-            cmd.push("-g")
-            cmd.push(box)
         } else { return 2 }
     }
+    if geometry != "" { cmd.push("-g"); cmd.push(geometry.clone()) }
+    let screens = monitors()?
+    let native = first == 1 && screens.len() == 1 && screens[0].x == 0 && screens[0].y == 0 && screens[0].scale == 1.0 && (output == "" || screens[0].name == output)
     let (pid, nonce) = std.sys.Fs.temp_seed("agent-shot")
     let file = "$dir/agent-shot-$pid-$nonce.png"
     let fd = std.sys.Fs.open(file, .CreateNew)?
     std.sys.Fs.close_quiet(move fd)
     cmd.push(file.clone())
-    let status = run(cmd) ?? 1
+    let captured = native && (native_shot(file, geometry, factor) ?? false)
+    let status: u8 = if captured { 0 } else { run(cmd) ?? 1 }
     if status != 0 { std.sys.Fs.remove(file)?; return status }
     std.sys.Stdio.write_out("$file\n")?
     0

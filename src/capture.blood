@@ -1,0 +1,99 @@
+namespace computer
+
+// libpng simplified API, PNG_IMAGE_VERSION 1. Layout is the public LP64 png_image.
+priv extern service Png {
+    fn write(@ptr mut image: [u8], file: std.ffi.CStr, convert: i32, @ptr pixels: [u8], stride: i32, palette: u64) -> i32 = "png_image_write_to_file"
+}
+
+priv fn save_pixels(file: str, pixels: [u8], width: u64, height: u64, format: u32) -> bool needs { Png, std.mem.Arena } fails { std.Malformed } {
+    if width == 0 || height == 0 || width > 32768 || height > 32768 || pixels.len() != width * height * 4 { return false }
+    let image = std.bytes.Bytes.new()
+    image.resize(104, 0)
+    image.put_u32_le(8, 1)
+    image.put_u32_le(12, width.to_u32())
+    image.put_u32_le(16, height.to_u32())
+    image.put_u32_le(20, format)
+    Png.write(mut image.slice_mut(0, 104), std.ffi.CStr.from_str(file)?, 0, pixels, 0, 0) != 0
+}
+
+// Read exactly one complete event, leaving subsequent events in the socket.
+priv fn next_frame(fd: std.os.Fd, mut b: std.bytes.Bytes) -> u32 needs { std.sys.Net } fails { std.sys.IoError } {
+    loop {
+        b.clear()
+        while b.len() < 8 {
+            let left = 8 - b.len()
+            if std.sys.Net.recv_upto(fd, mut b, left)? == 0 { return 3 }
+        }
+        let obj = std.bytes.load_u32_le(b.view_of(), 0)
+        let header = std.bytes.load_u32_le(b.view_of(), 4)
+        let size = (header >> 16).to_u64()
+        if size < 8 || size % 4 != 0 || (obj == 1 && (header & 65535) == 0) { return 3 }
+        while b.len() < size {
+            let left = size - b.len()
+            if std.sys.Net.recv_upto(fd, mut b, left)? == 0 { return 3 }
+        }
+        if obj == 11 { return header & 65535 }
+    }
+}
+
+priv fn native_shot(file: str, box: str, factor: f64) -> bool needs { std.sys.Host, Native, Posix, Png, std.mem.Arena } fails { std.sys.IoError, std.Malformed } {
+    let _guard = Posix.alarm(8)
+    let fd = display_socket()?
+    defer std.sys.Fs.close_quiet(move fd)
+    if !bind_global(fd, "zwlr_screencopy_manager_v1", 4)? || !bind_global(fd, "wl_output", 7)? || !bind_global(fd, "wl_shm", 10)? { return false }
+    let b = std.bytes.Bytes.new()
+    if box == "" { request(mut b, 4, 0, [11, 0, 7]) }
+    else {
+        let parts = box.replace(",", " ").replace("x", " ").split(" ")
+        if parts.len() != 4 { return false }
+        let words: std.Vec<u32> = [11, 0, 7]
+        for part in parts {
+            let n = std.num.parse_i64(part) ?? { return false }
+            if n < 0 || n > 32768 { return false }
+            words.push(n.to_u32())
+        }
+        request(mut b, 4, 1, words.view_of())
+    }
+    std.sys.Net.send(fd, b.view_of())?
+    if next_frame(fd, mut b)? != 0 || b.len() != 24 { return false }
+    let fmt = std.bytes.load_u32_le(b.view_of(), 8)
+    let width = std.bytes.load_u32_le(b.view_of(), 12)
+    let height = std.bytes.load_u32_le(b.view_of(), 16)
+    let stride = std.bytes.load_u32_le(b.view_of(), 20)
+    if width == 0 || height == 0 || width > 16384 || height > 16384 || stride < width * 4 { return false }
+    let size = stride.to_u64() * height.to_u64()
+    if size > 268435456 { return false }
+    // wl_shm ARGB/XRGB8888 or DRM ABGR/XBGR8888 on little-endian Linux.
+    if fmt != 0 && fmt != 1 && fmt != 0x34324241 && fmt != 0x34324258 { return false }
+    let pool = anonymous_file()?
+    defer std.sys.Fs.close_quiet(move pool)
+    std.sys.Fs.truncate(pool, size)?
+    b.clear()
+    request(mut b, 10, 0, [12, size.to_u32()])
+    if !send_fd(fd, b, pool)? { return false }
+    b.clear()
+    request(mut b, 12, 0, [13, 0, width, height, stride, fmt])
+    request(mut b, 11, 0, [13])
+    std.sys.Net.send(fd, b.view_of())?
+    let invert = false
+    loop {
+        let opcode = next_frame(fd, mut b)?
+        if opcode == 2 { break }
+        if opcode != 1 || b.len() != 12 { return false }
+        invert = (std.bytes.load_u32_le(b.view_of(), 8) & 1) != 0
+    }
+    let pixels = std.sys.Fs.read_exact_at(pool, 0, size)?
+    let w = (width.to_f64() * factor + 0.5).to_u64()
+    let h = (height.to_f64() * factor + 0.5).to_u64()
+    if w == 0 || h == 0 || w * h > 67108864 { return false }
+    let out = std.bytes.Bytes.with_capacity(w * h * 4)
+    for y in 0..h {
+        let sy = y * height.to_u64() / h
+        let line = (if invert { height.to_u64() - 1 - sy } else { sy }) * stride.to_u64()
+        for x in 0..w {
+            let at = line + 4 * (x * width.to_u64() / w)
+            out.push_u32_le(std.bytes.load_u32_le(pixels.view_of(), at) | 0xff000000)
+        }
+    }
+    save_pixels(file, out.view_of(), w, h, if fmt <= 1 { 19 } else { 3 })?
+}

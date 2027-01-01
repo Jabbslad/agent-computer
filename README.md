@@ -7,7 +7,7 @@ A command-line desktop for coding agents on Hyprland. The first GUI command star
 ## Requirements
 
 - Linux with systemd user services, a running Hyprland 0.57+ Lua session, and GPU support for nested Wayland rendering. The user manager must have `WAYLAND_DISPLAY` in its environment. No fallback to the user's display on startup failure.
-- Hyprland and `hyprctl`, D-Bus (`dbus-run-session`, `dbus-update-activation-environment`), `grim`, `wtype`, `wlrctl`, `notify-send`, GLib and AT-SPI 2 including `at-spi2-registryd`. The Nix package supplies these tools, but does not install a host compositor session.
+- Hyprland and `hyprctl`, D-Bus (`dbus-run-session`, `dbus-update-activation-environment`), `grim` for capture fallback, `notify-send`, libpng 1.6, libxkbcommon, GLib and AT-SPI 2 including `at-spi2-registryd`. The Nix package supplies these tools, but does not install a host compositor session.
 - Native x86-64 and ARM64 Linux flake outputs. Use a native builder for each architecture.
 
 ## Nix and Home Manager
@@ -39,7 +39,7 @@ hl.bind("SUPER + U", hl.dsp.exec_cmd("agent-computer toggle"))
 
 ## Other Linux distributions
 
-Install the runtime requirements above and the development libraries for AT-SPI 2 and GLib. Build with GNU Make, [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang and LLD. Blood is only needed at build time.
+Install the runtime requirements above and the development libraries for libpng, libxkbcommon, AT-SPI 2 and GLib. Build with GNU Make, [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30), Clang and LLD. Blood is only needed at build time.
 
 ```sh
 make
@@ -113,6 +113,10 @@ With `--window`, coordinates are logical pixels from the top left of the window.
 `key` accepts XKB key names (`Return`, `Escape`, `Left`, `plus`) and modifiers `ctrl`, `alt`, `shift`, `super` and `altgr`, e.g. `ctrl+shift+t`. `type` enters literal text. Never supply secrets as arguments.
 
 Targeted input rechecks focus, PID and geometry before sending input. It conservatively refuses overlay layers and ambiguous pointer hits, including overlapping windows. This is not atomic: focus can still change during input. Inspect the result before continuing. Foreground input remains disabled.
+
+## Native desktop I/O (0.5)
+
+The CLI queries Hyprland over its Unix socket. Input uses the Wayland virtual keyboard and virtual pointer protocols. On the default nested display, captures use `zwlr_screencopy_manager_v1`, shared memory and libpng. Foreground, multiple or scaled outputs, and unsupported formats use `grim`. Window capture is still a crop, not an unobscured surface export. The native protocol and ABI code targets little-endian 64-bit Linux. `systemctl` still handles on-demand startup and `notify-send` handles human assistance.
 
 ## Semantic snapshots (0.4)
 

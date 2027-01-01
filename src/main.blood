@@ -22,8 +22,8 @@ priv fn inspect(verb: str) -> bool {
     verb == "windows" || verb == "layers" || verb == "monitors" || verb == "screenshot"
 }
 
-pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, std.os.Errno } {
-    provide { std.sys.Host, Spi, Events, Posix, std.mem.Arena, std.Unsafe } {
+pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    provide { std.sys.Host, Spi, Events, Posix, Native, Png, std.mem.Arena, std.Unsafe } {
         let _mask = Posix.umask(0o077)
         if TOOL_PATH != "" {
             let path = std.os.env("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
@@ -79,7 +79,13 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.
             if verb == "watch" { return watch("$dir/hypr/${session.instance}/.socket2.sock")? }
         }
         if verb == "screenshot" { return screenshot(dir, args, i + 1)? }
-        if inspect(verb) && n == 0 { return run(["hyprctl", "-j", if verb == "windows" { "clients" } else { verb }])? }
+        if inspect(verb) && n == 0 {
+            let query = if verb == "windows" { "clients" } else { verb }
+            let reply = ipc("j/$query")?
+            if reply.is_empty() { return 1 }
+            std.sys.Stdio.write_out("${reply.trim()}\n")?
+            return 0
+        }
         if verb == "focus" || input_count(verb) != 0 { return interact(args)? }
         if semantic_command(verb) { return semantic(args, dir)? }
         std.sys.Stdio.eprintln(USAGE)

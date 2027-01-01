@@ -78,15 +78,9 @@ priv fn result(found: bool, c: Condition) -> u8 {
 
 priv fn compositor_check(c: Condition, deadline: u64) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad } {
     let query = if c.kind == "layer" { "layers" } else if c.kind == "focused" { "activewindow" } else { "clients" }
-    let cmd = std.sys.argv_command(["hyprctl", "-j", query])
-    cmd.stdout = .Capture
-    let now = std.sys.Clock.now()
-    if now >= deadline { return 5 }
-    cmd.timeout_ns = deadline - now
-    let reply = std.sys.Process.run_status(cmd)?
-    if reply.timed_out { return 5 }
-    if reply.status != std.sys.Exit.Code(0) { return 1 }
-    result(present(c.kind, c.value, reply.stdout)?, c)
+    let reply = ipc("j/$query", deadline)?
+    if reply == "" { return if std.sys.Clock.now() >= deadline { 5 } else { 1 } }
+    result(present(c.kind, c.value, reply)?, c)
 }
 
 // Subscribe before the first snapshot so a change cannot slip between the

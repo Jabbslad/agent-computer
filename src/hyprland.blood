@@ -44,26 +44,47 @@ priv fn watch(path: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError } 
     0
 }
 
-priv fn monitors() -> std.Vec<Monitor> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
-    std.json.decode(capture(["hyprctl", "-j", "monitors"])?)?
+priv fn ipc(query: str, deadline: u64 = 0) -> str needs { std.sys.Host } fails { std.sys.IoError } {
+    let dir = std.os.env("XDG_RUNTIME_DIR") ?? ""
+    let instance = std.os.env("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    if !dir.starts_with("/") || !valid_instance(instance) { return "" }
+    let fd = std.sys.Unix.connect("$dir/hypr/$instance/.socket.sock")?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Net.send(fd, query)?
+    std.sys.Net.shutdown_write(fd)?
+    let poll = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    std.sys.Poll.register_fd(mut poll, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let events: std.Vec<std.sys.PollEvent> = []
+    let buf = std.bytes.Bytes.new()
+    let until = if deadline == 0 { std.sys.Clock.now() + 5000000000 } else { deadline }
+    while buf.len() < 16777216 {
+        let now = std.sys.Clock.now()
+        if now >= until || std.sys.Poll.wait(mut poll, mut events, .Some(until - now))? == 0 { return "" }
+        if std.sys.Net.recv(fd, mut buf)? == 0 { return buf.to_str() ?? "" }
+    }
+    ""
 }
 
-priv fn workspace(verb: str) -> u8 needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+priv fn monitors() -> std.Vec<Monitor> needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad } {
+    std.json.decode(ipc("j/monitors")?)?
+}
+
+priv fn workspace(verb: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad } {
     let shown = false
     for screen in monitors()? {
         if screen.specialWorkspace.name == "special:agent" { shown = true }
     }
     if (verb == "show" && shown) || (verb == "hide" && !shown) { return 0 }
-    run(["hyprctl", "dispatch", "hl.dsp.workspace.toggle_special(\"agent\")"])?
+    if ipc("/dispatch hl.dsp.workspace.toggle_special(\"agent\")")?.trim() == "ok" { 0 } else { 1 }
 }
 
-priv fn cursor() -> Point needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
-    std.json.decode(capture(["hyprctl", "-j", "cursorpos"])?)?
+priv fn cursor() -> Point needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad } {
+    std.json.decode(ipc("j/cursorpos")?)?
 }
 
-priv fn move_to(x: i64, y: i64) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
-    let before = cursor()?
-    if run(["wlrctl", "pointer", "move", "${x - before.x}", "${y - before.y}"])? != 0 { return 1 }
+priv fn move_to(x: i64, y: i64) -> u8 needs { std.sys.Host, Posix } fails { std.sys.IoError, std.json.Bad } {
+    if pointer("move", x, y)? != 0 { return 1 }
     let after = cursor()?
     if after.x != x || after.y != y {
         std.sys.Stdio.eprintln("Pointer missed target; stopping")

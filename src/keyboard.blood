@@ -1,0 +1,73 @@
+namespace computer
+
+priv fn modifier_mask(parts: std.Vec<str>) -> u32 {
+    let mask: u32 = 0
+    for i in 0..parts.len() - 1 {
+        mask |= match parts[i] { "shift" => 1, "ctrl" => 4, "alt" => 8, "logo" => 64, "altgr" => 128, _ => 0 }
+    }
+    mask
+}
+
+// Each temporary map has at most 200 symbols. Only integer keysyms enter XKB.
+priv fn send_keys(fd: std.os.Fd, symbols: std.Vec<u32>, mods: u32) -> bool needs { std.sys.Host, Native } fails { std.sys.IoError } {
+    let map = "xkb_keymap { xkb_keycodes { minimum=8; maximum=255; "
+    for i in 0..symbols.len() { map.push("<K$i> = ${i + 38}; ") }
+    map.push("}; xkb_types { include \"complete\" }; xkb_compatibility { include \"complete\" }; xkb_symbols { ")
+    for i in 0..symbols.len() { map.push("key <K$i> { [ 0x${std.text.fmt_hex_u64(symbols[i].to_u64(), 8)} ] }; ") }
+    map.push("}; };")
+    let file = anonymous_file()?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, map)?
+    std.sys.Fs.write_all(file, [0u8])?
+    let b = std.bytes.Bytes.new()
+    request(mut b, 8, 0, [1, (map.len() + 1).to_u32()])
+    if !send_fd(fd, b, file)? { return false }
+    b.clear()
+    request(mut b, 8, 2, [mods, 0, 0, 0])
+    for i in 0..symbols.len() {
+        let key = i.to_u32() + 30
+        request(mut b, 8, 1, [timestamp(), key, 1])
+        request(mut b, 8, 1, [timestamp(), key, 0])
+    }
+    request(mut b, 8, 2, [0, 0, 0, 0])
+    std.sys.Net.send(fd, b.view_of())?
+    sync_display(fd, 9)?
+}
+
+priv fn keyboard(verb: str, text: str) -> u8 needs { std.sys.Host, Native, Posix, std.mem.Arena } fails { std.sys.IoError, std.Malformed } {
+    let symbols: std.Vec<u32> = []
+    let mods: u32 = 0
+    if verb == "key" {
+        let parts = chord(text)
+        if parts.is_empty() { return 2 }
+        mods = modifier_mask(parts)
+        let sym = Native.symbol(std.ffi.CStr.from_str(parts[parts.len() - 1])?, 0)
+        if sym == 0 { std.sys.Stdio.eprintln("Unknown XKB key"); return 2 }
+        symbols.push(sym)
+    } else {
+        for c in text.chars() {
+            let sym = Native.unicode(c)
+            if sym == 0 { return 2 }
+            symbols.push(sym)
+        }
+    }
+    let _guard = Posix.alarm(10)
+    let fd = display_socket()?
+    defer std.sys.Fs.close_quiet(move fd)
+    if !bind_global(fd, "zwp_virtual_keyboard_manager_v1", 4)? || !bind_global(fd, "wl_seat", 7)? { return 7 }
+    let b = std.bytes.Bytes.new()
+    request(mut b, 4, 0, [7, 8])
+    std.sys.Net.send(fd, b.view_of())?
+    let start: u64 = 0
+    while start < symbols.len() {
+        let chunk: std.Vec<u32> = []
+        while start < symbols.len() && chunk.len() < 200 { chunk.push(symbols[start]); start += 1 }
+        if !send_keys(fd, chunk, mods)? { return 1 }
+    }
+    0
+}
+
+test "native modifier mask" {
+    assert modifier_mask(chord("ctrl+shift+t")) == 5
+    assert modifier_mask(chord("Alt+Left")) == 8
+}

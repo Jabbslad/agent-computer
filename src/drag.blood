@@ -11,7 +11,7 @@ priv fn request(mut b: std.bytes.Bytes, object: u32, opcode: u32, words: [u32]) 
 }
 
 // Read through wl_callback.done, accounting for split or coalesced socket reads.
-priv fn roundtrip(fd: std.os.Fd, callback: u32) -> u32 needs { std.sys.Net } fails { std.sys.IoError } {
+priv fn roundtrip(fd: std.os.Fd, callback: u32, interface: str = "", registry: u32 = 2) -> u32 needs { std.sys.Net } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
     let offset: u64 = 0
     let manager: u32 = 0
@@ -27,9 +27,9 @@ priv fn roundtrip(fd: std.os.Fd, callback: u32) -> u32 needs { std.sys.Net } fai
             if end > data.len() { break }
             if (header & 65535) == 0 {
                 if obj == 1 { return 0 }
-                if obj == callback { return if callback == 3 { manager } else { 1 } }
-                if obj == 2 && length >= 20 + POINTER_MANAGER.len() + 1 && std.bytes.load_u32_le(data, offset + 12).to_u64() == POINTER_MANAGER.len() + 1 {
-                    if std.bytes.starts_with(data[offset + 16..end], POINTER_MANAGER) {
+                if obj == callback { return if interface != "" { manager } else { 1 } }
+                if obj == registry && length >= 20 + interface.len() + 1 && std.bytes.load_u32_le(data, offset + 12).to_u64() == interface.len() + 1 {
+                    if std.bytes.starts_with(data[offset + 16..end], interface) {
                         manager = std.bytes.load_u32_le(data, offset + 8)
                     }
                 }
@@ -44,7 +44,7 @@ priv fn timestamp() -> u32 needs { std.sys.Clock } {
     ((std.sys.Clock.now() / 1000000) & 0xffffffff).to_u32()
 }
 
-priv fn drag(p: Point, q: Point, target: std.Option<Window>) -> u8 needs { std.sys.Host, Posix } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+priv fn drag(p: Point, q: Point, target: std.Option<Window>) -> u8 needs { std.sys.Host, Posix } fails { std.sys.IoError, std.json.Bad } {
     let screens = monitors()?
     if screens.len() != 1 || screens[0].scale != 1.0 || screens[0].x != 0 || screens[0].y != 0 {
         std.sys.Stdio.eprintln("Drag requires a single unscaled agent display")
@@ -56,28 +56,10 @@ priv fn drag(p: Point, q: Point, target: std.Option<Window>) -> u8 needs { std.s
         if point.x < 0 || point.y < 0 || point.x >= width || point.y >= height { return 2 }
     }
     let _guard = Posix.alarm(5)
-    let dir = std.os.env("XDG_RUNTIME_DIR") ?? ""
-    let display = std.os.env("WAYLAND_DISPLAY") ?? ""
-    let fd = std.sys.Unix.connect("$dir/$display")?
+    let fd = display_socket()?
     defer std.sys.Fs.close_quiet(move fd)
     let b = std.bytes.Bytes.new()
-    request(mut b, 1, 1, [2]) // get_registry
-    request(mut b, 1, 0, [3]) // sync
-    std.sys.Net.send(fd, b.view_of())?
-    let manager = roundtrip(fd, 3)?
-    if manager == 0 { std.sys.Stdio.eprintln("Virtual pointer unavailable"); return 7 }
-    b.clear()
-    request(mut b, 2, 0, [manager, (POINTER_MANAGER.len() + 1).to_u32()])
-    b.push_str(POINTER_MANAGER)
-    b.push_byte(0)
-    while b.len() % 4 != 0 { b.push_byte(0) }
-    b.push_u32_le(1) // interface version
-    b.push_u32_le(4) // manager id
-    b.put_u32_le(4, b.len().to_u32() << 16)
-    request(mut b, 4, 0, [0, 5]) // create_virtual_pointer(default seat)
-    request(mut b, 1, 0, [6])
-    std.sys.Net.send(fd, b.view_of())?
-    if roundtrip(fd, 6)? == 0 || !verified(target, true)? { return 1 }
+    if !open_pointer(fd)? || !verified(target, true)? { return 1 }
     let current = cursor()?
     if current.x != p.x || current.y != p.y { return 1 }
     b.clear()

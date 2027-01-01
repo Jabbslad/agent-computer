@@ -92,7 +92,7 @@ priv fn enter(s: Session) needs { Posix, std.mem.Arena } fails { std.os.Errno, s
     set_var(c"DBUS_SESSION_BUS_ADDRESS", s.bus)?
 }
 
-priv fn ready(dir: str) -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.Malformed, std.os.Errno } {
+priv fn ready(dir: str) -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
     for _i in 0..100 {
         if std.sys.Fs.exists("$dir/session")? { break }
         std.sys.Clock.sleep(std.time.millis(100))

@@ -1,0 +1,112 @@
+namespace computer
+
+priv extern service Native {
+    fn duplicate(data: [u8]) -> u64 = "g_memdup2"
+    fn free(ptr: u64) = "g_free"
+    fn sendmsg(fd: i32, @ptr header: [u8], flags: i32) -> i64 = "sendmsg"
+    fn symbol(name: std.ffi.CStr, flags: i32) -> u32 = "xkb_keysym_from_name"
+    fn unicode(code: u32) -> u32 = "xkb_utf32_to_keysym"
+}
+
+priv fn display_socket() -> std.os.Fd needs { std.sys.Host } fails { std.sys.IoError } {
+    let dir = std.os.env("XDG_RUNTIME_DIR") ?? ""
+    let display = std.os.env("WAYLAND_DISPLAY") ?? ""
+    std.sys.Unix.connect("$dir/$display")?
+}
+
+// Registry objects are per connection. Use a separate sync for each bind so
+// no registry globals or in-flight protocol replies are accidentally consumed.
+priv fn bind_global(fd: std.os.Fd, name: str, id: u32) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    let registry = id - 2
+    request(mut b, 1, 1, [registry])
+    request(mut b, 1, 0, [id - 1])
+    std.sys.Net.send(fd, b.view_of())?
+    let global_id = roundtrip(fd, id - 1, name, registry)?
+    if global_id == 0 { std.sys.Stdio.eprintln("Wayland interface unavailable: $name"); return false }
+    b.clear()
+    request(mut b, registry, 0, [global_id, (name.len() + 1).to_u32()])
+    b.push_str(name)
+    b.push_byte(0)
+    while b.len() % 4 != 0 { b.push_byte(0) }
+    b.push_u32_le(1)
+    b.push_u32_le(id)
+    b.put_u32_le(4, b.len().to_u32() << 16)
+    std.sys.Net.send(fd, b.view_of())?
+    true
+}
+
+priv fn sync_display(fd: std.os.Fd, callback: u32) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.new()
+    request(mut b, 1, 0, [callback])
+    std.sys.Net.send(fd, b.view_of())?
+    roundtrip(fd, callback)? != 0
+}
+
+priv fn open_pointer(fd: std.os.Fd) -> bool needs { std.sys.Host } fails { std.sys.IoError } {
+    if !bind_global(fd, POINTER_MANAGER, 4)? { return false }
+    let b = std.bytes.Bytes.new()
+    request(mut b, 4, 0, [0, 5])
+    std.sys.Net.send(fd, b.view_of())?
+    sync_display(fd, 6)?
+}
+
+priv fn pointer(verb: str, x: i64, y: i64) -> u8 needs { std.sys.Host, Posix } fails { std.sys.IoError, std.json.Bad } {
+    let _guard = Posix.alarm(5)
+    let fd = display_socket()?
+    defer std.sys.Fs.close_quiet(move fd)
+    if !open_pointer(fd)? { return 7 }
+    let b = std.bytes.Bytes.new()
+    if verb == "move" {
+        let before = cursor()?
+        let dx = x - before.x
+        let dy = y - before.y
+        if dx < -8388608 || dx >= 8388608 || dy < -8388608 || dy >= 8388608 { return 2 }
+        request(mut b, 5, 0, [timestamp(), ((dx * 256) & 0xffffffff).to_u32(), ((dy * 256) & 0xffffffff).to_u32()])
+    } else if verb == "scroll" {
+        request(mut b, 5, 3, [timestamp(), 0, ((y * 256) & 0xffffffff).to_u32()])
+    } else {
+        request(mut b, 5, 2, [timestamp(), 272, 1])
+        request(mut b, 5, 4, [])
+        request(mut b, 5, 2, [timestamp(), 272, 0])
+    }
+    request(mut b, 5, 4, [])
+    std.sys.Net.send(fd, b.view_of())?
+    if sync_display(fd, 7)? { 0 } else { 1 }
+}
+
+// Linux LP64 msghdr, iovec and SCM_RIGHTS. Only send a descriptor on the first
+// write. The small request buffers are owned by GLib until sendmsg returns.
+priv fn send_fd(fd: std.os.Fd, msg: std.bytes.Bytes, shared: std.os.Fd) -> bool needs { Native, std.sys.Net } fails { std.sys.IoError } {
+    let payload = Native.duplicate(msg.view_of())
+    defer Native.free(payload)
+    let v = std.bytes.Bytes.new()
+    v.push_u64_le(payload)
+    v.push_u64_le(msg.len())
+    let iov = Native.duplicate(v.view_of())
+    defer Native.free(iov)
+    v.clear()
+    v.push_u64_le(20)
+    v.push_u32_le(1)
+    v.push_u32_le(1)
+    v.push_u32_le(shared.borrow().raw_fd().to_u32())
+    v.push_u32_le(0)
+    let control = Native.duplicate(v.view_of())
+    defer Native.free(control)
+    v.clear()
+    for word in [0u64, 0u64, iov, 1u64, control, 24u64, 0u64] { v.push_u64_le(word) }
+    let sent = Native.sendmsg(fd.borrow().raw_fd(), v.view_of(), 0x4000)
+    if sent <= 0 { return false }
+    if sent.to_u64() < msg.len() { std.sys.Net.send(fd, msg.view_range(sent.to_u64(), msg.len()))? }
+    true
+}
+
+priv fn anonymous_file() -> std.os.Fd needs { std.sys.Host } fails { std.sys.IoError } {
+    let dir = std.os.env("XDG_RUNTIME_DIR") ?? ""
+    let (pid, nonce) = std.sys.Fs.temp_seed("wayland")
+    let path = "$dir/.wl-$pid-$nonce"
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.remove(path)?
+    move fd
+}

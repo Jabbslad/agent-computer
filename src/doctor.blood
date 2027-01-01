@@ -28,7 +28,7 @@ priv fn compatible(version: str) -> bool {
 // No startup, screen capture, user data or changes to the host session.
 priv fn doctor() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     let ok = true
-    for name in ["Hyprland", "hyprctl", "systemctl", "systemd-run", "dbus-run-session", "dbus-update-activation-environment", "grim", "wtype", "wlrctl", "notify-send"] {
+    for name in ["Hyprland", "hyprctl", "systemctl", "systemd-run", "dbus-run-session", "dbus-update-activation-environment", "grim", "notify-send"] {
         if std.sys.which(name, .AllowScripts) is .None {
             std.sys.Stdio.eprintln("Missing executable: $name")
             ok = false
@@ -43,7 +43,7 @@ priv fn doctor() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
         std.sys.Stdio.eprintln("Expected a Wayland socket under XDG_RUNTIME_DIR")
         ok = false
     }
-    let raw = capture(["hyprctl", "-j", "version"]) ?? ""
+    let raw = ipc("j/version") ?? ""
     let host: Version = std.json.decode(raw) ?? Version { version: "unknown" }
     if !compatible(host.version) {
         std.sys.Stdio.eprintln("Expected a running Hyprland >= 0.57; detected ${host.version}")

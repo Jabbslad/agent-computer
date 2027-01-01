@@ -12,8 +12,8 @@
   hyprland,
   libnotify,
   systemd,
-  wlrctl,
-  wtype,
+  libxkbcommon,
+  libpng,
 }:
 let
   version = "0.0.30";
@@ -33,17 +33,17 @@ let
     hyprland
     libnotify
     systemd
-    wlrctl
-    wtype
   ];
   libraries = [
     at-spi2-core
     glib
+    libxkbcommon
+    libpng
   ];
 in
 stdenv.mkDerivation {
   pname = "agent-computer";
-  version = "0.4.0";
+  version = "0.5.0";
   src = ../.;
   buildInputs = libraries;
   nativeBuildInputs = [
