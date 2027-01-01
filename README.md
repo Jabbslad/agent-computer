@@ -27,22 +27,22 @@ gets cut off. Fix it and show me the before and after screenshots.
 
 ## Push the button
 
-Got [Zenity](https://gitlab.gnome.org/GNOME/zenity)? Start a fresh session called `demo`:
+You’ll need [Zenity](https://gitlab.gnome.org/GNOME/zenity). On NixOS, run `nix shell nixpkgs#zenity` first. Then launch the dialog in a fresh session called `demo`:
 
 ```sh
 agent-computer --session demo launch zenity --info \
-  --text='Do not press this button.' --ok-label='Press me'
-agent-computer --session demo wait control 'Press me'
+  --text='Do not press this button.' --ok-label='Press me' &&
+agent-computer --session demo wait control 'Press me' --window zenity --timeout 10s
 ```
 
 <p align="center">
   <img src="docs/forbidden-button.png" width="300" alt="The actual Zenity dialog on the agent desktop. Its only button says Press me.">
 </p>
 
-There’s only one way to test it.
+Once the wait succeeds, press it. The dialog closes, so rerun the launch step before each attempt.
 
 ```sh
-agent-computer --session demo press 'Press me' --expect-gone zenity
+agent-computer --session demo press 'Press me' --window zenity --expect-gone zenity
 ```
 
 If the dialog stays open, the command fails. If it disappears, congratulations. You’ve written a GUI test and disobeyed a computer.
