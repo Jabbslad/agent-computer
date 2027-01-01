@@ -19,10 +19,11 @@ priv fn browser_options(args: std.Vec<str>) -> std.Option<Browser> {
     .Some(opts)
 }
 
-priv fn browser(args: std.Vec<str>, runtime: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+priv fn browser(args: std.Vec<str>, runtime: str, spec: Desktop) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
     let .Some(opts) = browser_options(args) else { std.sys.Stdio.eprintln(USAGE); return 2 }
     let mode = if opts.temporary { "temporary" } else { "persistent" }
-    let unit = "agent-browser-${opts.engine}-$mode.service"
+    let leaf = "agent-browser-${opts.engine}${spec.suffix}"
+    let unit = "$leaf-$mode.service"
     if opts.action == "--stop" { return run(["systemctl", "--user", "stop", unit])? }
     let lock = std.sys.Fs.lock_path("$runtime/agent-browser.lock")?
     defer std.sys.Fs.Lock.release(move lock)
@@ -34,7 +35,7 @@ priv fn browser(args: std.Vec<str>, runtime: str) -> u8 needs { std.sys.Host } f
     let home = std.os.env("HOME") ?? ""
     let data = std.os.env("XDG_DATA_HOME") ?? "$home/.local/share"
     if !home.starts_with("/") || !data.starts_with("/") { return 1 }
-    let dir = if opts.temporary { "$runtime/agent-browser-${opts.engine}" } else { "$data/agent-computer/${opts.engine}" }
+    let dir = if opts.temporary { "$runtime/$leaf" } else { "$data/agent-computer/${opts.engine}${spec.suffix}" }
     if opts.action == "--reset" {
         // Never delete user data: rotate only this tool's inactive profile.
         if !std.sys.Fs.exists(dir)? { return 0 }
@@ -50,8 +51,8 @@ priv fn browser(args: std.Vec<str>, runtime: str) -> u8 needs { std.sys.Host } f
         if std.sys.which(name, .AllowScripts) is .Some(path) { program = path; break }
     }
     if program == "" { std.sys.Stdio.eprintln("No ${opts.engine} browser found on PATH"); return 7 }
-    if start()? != 0 { return 1 }
-    let .Some(s) = load_session("$runtime/ac")? else { return 1 }
+    if start(spec)? != 0 { return 1 }
+    let .Some(s) = load_session(spec.dir)? else { return 1 }
     if !opts.temporary {
         std.sys.Fs.make_dir_all(dir)?
         if std.sys.Fs.stat(dir)?.kind != std.sys.FileKind.Dir { return 1 }
@@ -61,7 +62,7 @@ priv fn browser(args: std.Vec<str>, runtime: str) -> u8 needs { std.sys.Host } f
         "--setenv=XDG_DATA_HOME=$dir/data", "--setenv=XDG_STATE_HOME=$dir/state",
         "--setenv=MOZ_ENABLE_WAYLAND=1", "--property=UMask=0077"]
     if opts.temporary {
-        options.push("--property=RuntimeDirectory=agent-browser-${opts.engine}")
+        options.push("--property=RuntimeDirectory=$leaf")
         options.push("--property=RuntimeDirectoryMode=0700")
     }
     // Do not activate the user's keyring on the nested session bus. Keep
@@ -85,7 +86,7 @@ priv fn browser(args: std.Vec<str>, runtime: str) -> u8 needs { std.sys.Host } f
         cmd.push("--disable-sync")
     }
     cmd.push(if opts.url == "" { "about:blank" } else { opts.url.clone() })
-    launch(s, cmd, options)?
+    launch(spec, s, cmd, options)?
 }
 
 test "browser accepts URLs but not profile or sandbox overrides" {

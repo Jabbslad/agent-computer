@@ -19,16 +19,12 @@ priv fn clear_display() needs { Posix } fails { std.os.Errno } {
     let _key = Posix.unset(c"EXA_API_KEY")?
 }
 
-priv fn start() -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
-    run(["systemctl", "--user", "start", "agent-computer.service"])?
-}
-
 // The parent Wayland socket is absolute because the child has its own runtime directory.
-priv fn serve() -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+priv fn serve(spec: Desktop) -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let runtime = std.os.env("XDG_RUNTIME_DIR") ?? ""
     let dir = std.os.env("RUNTIME_DIRECTORY") ?? ""
     let display = std.os.env("WAYLAND_DISPLAY") ?? ""
-    if !runtime.starts_with("/") || dir != "$runtime/ac" || display.contains("/") || !socket("$runtime/$display") { return 1 }
+    if !runtime.starts_with("/") || dir != spec.dir || display.contains("/") || !socket("$runtime/$display") { return 1 }
     clear_display()?
     let _instance = Posix.unset(c"HYPRLAND_INSTANCE_SIGNATURE")?
     let _bus = Posix.unset(c"DBUS_SESSION_BUS_ADDRESS")?
@@ -38,13 +34,14 @@ priv fn serve() -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.s
         let data = std.os.env("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
         set_var(c"XDG_DATA_DIRS", "$SPI_DATA:$data")?
     }
-    run(["dbus-run-session", "--", std.sys.Process.self_path()?, "--desktop"])?
+    if spec.name != "default" { set_var(c"AGENT_NAMED_DESKTOP", "1")? }
+    run(["dbus-run-session", "--", std.sys.Process.self_path()?, "--session", spec.name.clone(), "--desktop"])?
 }
 
-priv fn desktop() -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
+priv fn desktop(spec: Desktop) -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
     let dir = std.os.env("XDG_RUNTIME_DIR") ?? ""
     let parent = std.os.env("WAYLAND_DISPLAY") ?? ""
-    if !dir.ends_with("/ac") || dir != (std.os.env("RUNTIME_DIRECTORY") ?? "") || !parent.starts_with("/") { return 1 }
+    if !dir.ends_with("/${spec.leaf}") || dir != (std.os.env("RUNTIME_DIRECTORY") ?? "") || !parent.starts_with("/") { return 1 }
     // No systemd activation on this private accessibility bus.
     let _display = Posix.unset(c"WAYLAND_DISPLAY")?
     let registry_path = registry_program()
@@ -57,7 +54,7 @@ priv fn desktop() -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std
     run(["Hyprland", "-c", desktop_config()?])?
 }
 
-priv struct Session { dir: str, display: str, instance: str, bus: str }
+priv struct Session { dir: str, display: str, instance: str, bus: str, pid: i64 }
 
 priv fn socket(path: str) -> bool needs { std.sys.Fs } {
     let stat = std.sys.Fs.stat(path) ?? { return false }
@@ -74,14 +71,15 @@ priv fn valid_instance(id: str) -> bool {
 
 priv fn load_session(dir: str) -> std.Option<Session> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed } {
     let fields = std.sys.Fs.read_text("$dir/session")?.lines()
-    if fields.len() != 3 { return .None }
+    if fields.len() != 3 && fields.len() != 4 { return .None }
+    let pid: i64 = if fields.len() == 4 { std.num.parse_i64(fields[3]) ?? 0 } else { 0 }
     let display = fields[0].clone()
     let instance = fields[1].clone()
     let bus = fields[2].clone()
     if !digits(display.strip_prefix("wayland-") ?? "") || !valid_instance(instance) { return .None }
     if !bus.starts_with("unix:") || bus == (std.os.env("DBUS_SESSION_BUS_ADDRESS") ?? "") { return .None }
     if !socket("$dir/$display") || !socket("$dir/hypr/$instance/.socket.sock") { return .None }
-    .Some(Session { dir: dir.clone(), display, instance, bus })
+    .Some(Session { dir: dir.clone(), display, instance, bus, pid })
 }
 
 priv fn enter(s: Session) needs { Posix, std.mem.Arena } fails { std.os.Errno, std.Malformed } {
@@ -92,12 +90,14 @@ priv fn enter(s: Session) needs { Posix, std.mem.Arena } fails { std.os.Errno, s
     set_var(c"DBUS_SESSION_BUS_ADDRESS", s.bus)?
 }
 
-priv fn ready(dir: str) -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+priv fn ready(spec: Desktop) -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    let dir = spec.dir.clone()
     for _i in 0..100 {
         if std.sys.Fs.exists("$dir/session")? { break }
         std.sys.Clock.sleep(std.time.millis(100))
     }
     let .Some(s) = load_session(dir)? else { return 1 }
+    if spec.name != "default" && !place(spec, s.pid)? { return 1 }
     enter(s)?
     for monitor in monitors()? {
         if monitor.name != "FALLBACK" {
@@ -108,7 +108,7 @@ priv fn ready(dir: str) -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails
 }
 
 // Start applications from the user manager, not the agent's credential-bearing environment.
-priv fn launch(s: Session, args: std.Vec<str>, options: std.Vec<str> = []) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+priv fn launch(spec: Desktop, s: Session, args: std.Vec<str>, options: std.Vec<str> = []) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
     let lock = std.sys.Fs.lock_path("${s.dir}.launch")?
     defer std.sys.Fs.Lock.release(move lock)
     let .Some(policy) = policy_for(s.dir)? else { std.sys.Stdio.eprintln("Invalid sandbox policy"); return 1 }
@@ -117,7 +117,7 @@ priv fn launch(s: Session, args: std.Vec<str>, options: std.Vec<str> = []) -> u8
         return 1
     }
     let cmd: std.Vec<str> = ["systemd-run", "--user", "--collect", "--quiet", "--service-type=exec",
-        "--property=BindsTo=agent-computer.service", "--property=After=agent-computer.service",
+        "--property=BindsTo=${spec.unit}", "--property=After=${spec.unit}",
         "--property=UnsetEnvironment=DISPLAY WAYLAND_SOCKET AT_SPI_BUS_ADDRESS EXA_API_KEY NO_AT_BRIDGE",
         "--setenv=GTK_A11Y=atspi", "--setenv=QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1",
         "--setenv=XDG_RUNTIME_DIR=${s.dir}", "--setenv=WAYLAND_DISPLAY=${s.display}",

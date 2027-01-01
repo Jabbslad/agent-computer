@@ -1,0 +1,138 @@
+namespace computer
+
+priv struct Desktop {
+    name: str
+    unit: str
+    leaf: str
+    dir: str
+    workspace: str
+    suffix: str
+}
+
+// A Hyprland socket path includes the instance signature and must fit sun_path.
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 8 || !std.text.is_ascii_lower(name.byte(0)) { return false }
+    for i in 1..name.len() {
+        let c = name.byte(i)
+        if !std.text.is_ascii_lower(c) && !std.text.is_ascii_digit(c) && c != 45 { return false }
+    }
+    true
+}
+
+priv fn select_desktop(runtime: str, name: str) -> Desktop {
+    let suffix = if name == "default" { "" } else { "-$name" }
+    let leaf = if name == "default" { "ac" } else { "a-$name" }
+    Desktop { name: name.clone(), unit: "agent-computer$suffix.service", leaf: leaf.clone(), dir: "$runtime/$leaf", workspace: "agent$suffix", suffix }
+}
+
+// Accept the global flag before or immediately after the verb. Never reinterpret
+// arguments belonging to the launched application.
+priv fn select_args(mut args: std.Vec<str>) -> str {
+    let at: u64 = if args[0] == "--session" { 0 } else { 1 }
+    if args.len() <= at || args[at] != "--session" { return "default" }
+    if args.len() < 3 || args.len() < at + 2 { return "" }
+    let name = args[at + 1].clone()
+    let rest: std.Vec<str> = []
+    for i in 0..args.len() {
+        if i != at && i != at + 1 { rest.push(args[i].clone()) }
+    }
+    args = rest
+    name
+}
+
+priv fn state_of(unit: str) -> str needs { std.sys.Process } {
+    capture(["systemctl", "--user", "show", "-p", "ActiveState", "--value", unit.clone()]) ?? "unknown"
+}
+
+@derive(std.Json)
+priv struct KeyboardLayout { str: str }
+
+priv fn start(spec: Desktop) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    if spec.name == "default" { return run(["systemctl", "--user", "start", spec.unit.clone()])? }
+    let lock = std.sys.Fs.lock_path("${spec.dir}.start")?
+    defer std.sys.Fs.Lock.release(move lock)
+    if state_of(spec.unit) == "active" { return 0 }
+    let exe = std.sys.Process.self_path()?
+    if exe.contains(" ") || exe.contains("%") { return 2 }
+    let layout: KeyboardLayout = std.json.decode(ipc("j/getoption input:kb_layout")?) ?? KeyboardLayout { str: "us" }
+    // Transient units are collected on exit; the default unit remains usable
+    // on installations which predate named sessions.
+    run(["systemd-run", "--user", "--collect", "--quiet", "--unit=${spec.unit}", "--service-type=exec",
+        "--setenv=AGENT_KEYBOARD=${layout.str}", "--property=PartOf=graphical-session.target hyprland-session.target",
+        "--property=RuntimeDirectory=${spec.leaf}", "--property=RuntimeDirectoryMode=0700",
+        "--property=TimeoutStartSec=15", "--property=TimeoutStopSec=5",
+        "--property=ExecStartPost=$exe --session ${spec.name} --ready",
+        "--expand-environment=no", "--", exe, "--session", spec.name.clone(), "--serve"])?
+}
+
+// Match the nested compositor's own PID, not just the shared Aquamarine title.
+// Run from ExecStartPost before changing to the inner IPC socket.
+priv fn place(spec: Desktop, pid: i64) -> bool needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad } {
+    if pid <= 0 { return false }
+    for _i in 0..60 {
+        for w in clients()? {
+            if w.pid == pid && w.class == "aquamarine" && w.mapped && address_ok(w.address) {
+                let reply = ipc("/dispatch hl.dsp.window.move({ workspace = \"special:${spec.workspace}\", follow = false, window = \"address:${w.address}\" })")?
+                if reply.trim() != "ok" { std.sys.Stdio.eprintln(reply); return false }
+                for moved in clients()? {
+                    if moved.pid == pid && moved.address == w.address && moved.workspace.name == "special:${spec.workspace}" { return true }
+                }
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    std.sys.Stdio.eprintln("Could not place the named desktop on its own workspace")
+    false
+}
+
+@derive(std.Json)
+priv struct UnitInfo { unit: str, active: str }
+
+@derive(std.Json)
+priv struct Summary { name: str, state: str, mode: str, workspace: str, memory_bytes: u64, cpu_ns: u64, tasks: u64 }
+
+priv fn summary(spec: Desktop, state: str) -> Summary needs { std.sys.Host } fails { std.sys.IoError } {
+    let p = policy_for(spec.dir)?
+    let mode = if p is .Some(policy) { policy.mode.clone() } else { "invalid" }
+    let info = capture(["systemctl", "--user", "show", "-p", "MemoryCurrent,CPUUsageNSec,TasksCurrent", spec.unit.clone()]) ?? ""
+    let result = Summary { name: spec.name.clone(), state: state.clone(), mode, workspace: spec.workspace.clone(), memory_bytes: 0, cpu_ns: 0, tasks: 0 }
+    for line in info.lines() {
+        let parts = line.split("=")
+        if parts.len() != 2 { continue }
+        let value = std.num.parse_u64(parts[1]) ?? 0
+        if parts[0] == "MemoryCurrent" { result.memory_bytes = value }
+        if parts[0] == "CPUUsageNSec" { result.cpu_ns = value }
+        if parts[0] == "TasksCurrent" { result.tasks = value }
+    }
+    result
+}
+
+priv fn sessions(runtime: str, json: bool) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad } {
+    let raw = capture(["systemctl", "--user", "list-units", "agent-computer*.service", "--output=json"]) ?? { return 1 }
+    let units: std.Vec<UnitInfo> = std.json.decode(raw)?
+    let rows: std.Vec<Summary> = []
+    for item in units {
+        let name = if item.unit == "agent-computer.service" { "default" } else {
+            let base = item.unit.strip_prefix("agent-computer-") ?? ""
+            base.strip_suffix(".service") ?? ""
+        }
+        if !valid_name(name) { continue }
+        let spec = select_desktop(runtime, name)
+        if item.unit != spec.unit { continue }
+        let row = summary(spec, item.active)?
+        if !json { std.sys.Stdio.write_out("$name  ${row.state}  ${row.mode}  special:${row.workspace}  ${row.memory_bytes / 1048576} MiB\n")? }
+        rows.push(row)
+    }
+    if json { std.sys.Stdio.write_out("${std.json.encode(rows)}\n")? }
+    0
+}
+
+test "session names cannot inject units, workspace selectors or paths" {
+    for name in ["", "../host", "two words", "-a", "longerthan8", "x;exec", "a@b"] { assert !valid_name(name) }
+    assert valid_name("frontend") && valid_name("test-1")
+    let args: std.Vec<str> = ["launch", "--session", "dev", "app", "--session", "other"]
+    assert select_args(mut args) == "dev"
+    assert args == ["launch", "app", "--session", "other"]
+    assert select_desktop("/tmp", "default").dir == "/tmp/ac"
+    assert select_desktop("/tmp", "dev").dir == "/tmp/a-dev"
+}

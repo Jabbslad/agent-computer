@@ -1,25 +1,28 @@
 namespace computer
 
-priv fn begin_sandbox(dir: str, args: std.Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+priv fn begin_sandbox(spec: Desktop, args: std.Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let dir = spec.dir.clone()
     let .Some(p) = requested(args) else { std.sys.Stdio.eprintln("Invalid sandbox options or project grant"); return 2 }
     let lock = std.sys.Fs.lock_path("$dir.launch")?
     defer std.sys.Fs.Lock.release(move lock)
-    let state = capture(["systemctl", "--user", "show", "-p", "ActiveState", "--value", "agent-computer.service"]) ?? "unknown"
+    let state = state_of(spec.unit)
     if state != "inactive" && state != "failed" {
         std.sys.Stdio.eprintln("Stop the existing desktop before changing its policy")
         return 1
     }
     std.sys.Fs.write_atomic(policy_path(dir), std.json.encode(p))?
     if probe(p, "")? != 0 { return 7 }
-    if start()? != 0 { return 1 }
+    if start(spec)? != 0 { return 1 }
     let .Some(s) = load_session(dir)? else { return 1 }
     probe(p, "$dir/${s.display}")?
 }
 
-priv fn stop_desktop(dir: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    if run(["systemctl", "--user", "stop", "agent-computer.service"])? != 0 { return 1 }
+priv fn stop_desktop(spec: Desktop) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let dir = spec.dir.clone()
+    if state_of(spec.unit) != "inactive" && run(["systemctl", "--user", "stop", spec.unit.clone()])? != 0 { return 1 }
     let lock = std.sys.Fs.lock_path("$dir.launch")?
     defer std.sys.Fs.Lock.release(move lock)
+    if state_of(spec.unit) != "inactive" { return 1 }
     if std.sys.Fs.exists(policy_path(dir))? { std.sys.Fs.remove(policy_path(dir))? }
     0
 }

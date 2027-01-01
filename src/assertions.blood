@@ -106,9 +106,9 @@ priv fn compositor_wait(c: Condition, path: str, deadline: u64) -> u8 needs { st
     }
 }
 
-priv fn check_private(c: Condition, runtime: str) -> u8 needs { std.sys.Host, Spi, Events, Posix, std.mem.Arena } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
-    if !runtime.starts_with("/") || start()? != 0 { return 1 }
-    let .Some(session) = load_session("$runtime/ac")? else { return 1 }
+priv fn check_private(c: Condition, spec: Desktop) -> u8 needs { std.sys.Host, Spi, Events, Posix, std.mem.Arena } fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os.Errno } {
+    if start(spec)? != 0 { return 1 }
+    let .Some(session) = load_session(spec.dir)? else { return 1 }
     enter(session)?
     let deadline = std.sys.Clock.now() + (if c.timeout_ms == 0 { 5000 } else { c.timeout_ms }) * 1000000
     if c.kind == "control" || c.kind == "text" { return access_wait(c, deadline)? }
@@ -118,10 +118,10 @@ priv fn check_private(c: Condition, runtime: str) -> u8 needs { std.sys.Host, Sp
 @derive(std.Json)
 priv struct Report { ok: bool, code: u8, status: str, elapsed_ms: u64 }
 
-priv fn assertion(args: std.Vec<str>, runtime: str) -> u8 needs { std.sys.Host, Spi, Events, Posix, std.mem.Arena } fails { std.sys.IoError } {
+priv fn assertion(args: std.Vec<str>, spec: Desktop) -> u8 needs { std.sys.Host, Spi, Events, Posix, std.mem.Arena } fails { std.sys.IoError } {
     let started = std.sys.Clock.now()
     let code: u8 = 2
-    if condition(args) is .Some(c) { code = check_private(c, runtime) ?? 1 }
+    if condition(args) is .Some(c) { code = check_private(c, spec) ?? 1 }
     let status = match code {
         0 => "matched",
         2 => "invalid_arguments",

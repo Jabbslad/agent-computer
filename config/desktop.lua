@@ -13,6 +13,11 @@ hl.on("hyprland.start", function()
   for _, key in ipairs({ "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "DBUS_SESSION_BUS_ADDRESS" }) do
     f:write(assert(os.getenv(key)), "\n")
   end
+  if os.getenv("AGENT_NAMED_DESKTOP") == "1" then
+    local stat = assert(io.open("/proc/self/stat"))
+    f:write(assert(stat:read("*n")), "\n")
+    stat:close()
+  end
   f:close()
   assert(os.rename(path .. ".tmp", path))
 end)

@@ -67,6 +67,24 @@ agent-computer --help
 
 The desktop survives the agent exiting. `agent-computer stop` closes it and its managed apps; save work first. For startup failures see `journalctl --user -u agent-computer.service -b`. `doctor` doesn't test GPU buffer sharing, verify a keybinding, or guarantee that a particular app supports accessibility.
 
+## Concurrent desktops (0.9)
+
+```sh
+agent-computer start --session frontend
+agent-computer start --session testing --sandbox
+agent-computer sessions --json
+agent-computer --session frontend launch ghostty --gtk-single-instance=false
+agent-computer --session testing permissions --json
+agent-computer show --session frontend
+agent-computer status --session frontend --json
+agent-computer stop --session testing
+agent-computer stop --session frontend
+```
+
+Put `--session NAME` before or immediately after the command, before any application arguments. Names start with a lowercase letter and contain up to eight lowercase letters, digits or hyphens (Unix socket path limit). `default` uses the original service. Named desktops are transient systemd user units, each with its own runtime directory, display, bus, workspace, policies, snapshot IDs and browser profiles. They use the host keyboard layout. Use `show`, `hide` or `toggle` to access `special:agent-NAME`; the default shortcut still targets `default`. Do not combine named sessions with `--foreground`.
+
+`status --json` and `sessions --json` report compositor service memory, CPU time and tasks, not the separately managed app units. Stop only sessions you own, after saving work. Names isolate desktops, not users. A private app can access other sessions' files. Use an explicit name every time: omitting it selects the default, not the last session.
+
 ## Restricted launches (0.8, experimental)
 
 Use `agent-computer doctor --security` to probe Bubblewrap and user namespaces. With the desktop stopped:

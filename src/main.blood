@@ -1,6 +1,6 @@
 namespace computer
 
-priv const USAGE: str = "agent-computer doctor [--security] | start [--sandbox [--network] [--read-only DIR | --read-write DIR]...]\n  permissions [--json] | stop | status | show | hide | toggle | ask MESSAGE [--wait]\n  [--foreground] windows|monitors|layers|screenshot [--region X,Y,W,H | --window CLASS_OR_ADDRESS | --monitor NAME] [--scale N] [--out FILE.png]\n  compare BEFORE.png AFTER.png [--tolerance 0..255] [--ignore X,Y,W,H] [--within X,Y,W,H] [--max-percent N] [--out DIFF.png]\n  record [--duration 2s] [--out FILE.mkv] | frames FILE.mkv [--interval 50ms] [--out NEW_DIR]\n  resize WIDTH HEIGHT [--scale N] | resize reset\n  expect|wait window|gone|focused|layer|control|text VALUE [--not] [--json] [--timeout 5s (wait only)]\n  browser [--firefox] [--temporary] [URL | --stop | --reset]\n  launch PROGRAM [ARGS...] | run PROGRAM [ARGS...] | watch | focus CLASS_OR_ADDRESS\n  snapshot [--interactive] [--role ROLE] [--find TEXT] [--diff] [--json] [--window TARGET]\n  controls | read | press NAME_OR_ID | fill NAME_OR_ID TEXT | clear NAME_OR_ID [--window TARGET]\n  type TEXT | key [MOD+...]KEY | move X Y | click X Y | drag X1 Y1 X2 Y2 | scroll Y\n  Append --window CLASS_OR_ADDRESS to input commands for verified focus and window-local coordinates.\n"
+priv const USAGE: str = "agent-computer [--session NAME] sessions [--json] | status [--json] | doctor [--security] | start [--sandbox [--network] [--read-only DIR | --read-write DIR]...]\n  permissions [--json] | stop | status | show | hide | toggle | ask MESSAGE [--wait]\n  [--foreground] windows|monitors|layers|screenshot [--region X,Y,W,H | --window CLASS_OR_ADDRESS | --monitor NAME] [--scale N] [--out FILE.png]\n  compare BEFORE.png AFTER.png [--tolerance 0..255] [--ignore X,Y,W,H] [--within X,Y,W,H] [--max-percent N] [--out DIFF.png]\n  record [--duration 2s] [--out FILE.mkv] | frames FILE.mkv [--interval 50ms] [--out NEW_DIR]\n  resize WIDTH HEIGHT [--scale N] | resize reset\n  expect|wait window|gone|focused|layer|control|text VALUE [--not] [--json] [--timeout 5s (wait only)]\n  browser [--firefox] [--temporary] [URL | --stop | --reset]\n  launch PROGRAM [ARGS...] | run PROGRAM [ARGS...] | watch | focus CLASS_OR_ADDRESS\n  snapshot [--interactive] [--role ROLE] [--find TEXT] [--diff] [--json] [--window TARGET]\n  controls | read | press NAME_OR_ID | fill NAME_OR_ID TEXT | clear NAME_OR_ID [--window TARGET]\n  type TEXT | key [MOD+...]KEY | move X Y | click X Y | drag X1 Y1 X2 Y2 | scroll Y\n  Append --window CLASS_OR_ADDRESS to input commands for verified focus and window-local coordinates.\n"
 
 priv fn run(argv: std.Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command(argv)
@@ -34,7 +34,10 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os
             std.sys.Stdio.write_out(USAGE)?
             return 0
         }
+        let name = select_args(mut args)
+        if !valid_name(name) { std.sys.Stdio.eprintln("Expected a session name: [a-z][a-z0-9-]{0,7}"); return 2 }
         let host = args[0] == "--foreground"
+        if host && name != "default" { return 2 }
         let i: u64 = if host { 1 } else { 0 }
         if i >= args.len() || (host && !inspect(args[i])) {
             std.sys.Stdio.eprintln("--foreground permits inspection only")
@@ -48,22 +51,29 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os
         if verb == "doctor" && n == 1 && args[1] == "--security" { return security_doctor()? }
         let runtime = std.os.env("XDG_RUNTIME_DIR") ?? ""
         if !runtime.starts_with("/") { return 1 }
-        let dir = if host { runtime.clone() } else { "$runtime/ac" }
-        if verb == "start" && n > 0 { return begin_sandbox(dir, args)? }
-        if verb == "stop" && n == 0 { return stop_desktop(dir)? }
+        let spec = select_desktop(runtime, name)
+        let dir = if host { runtime.clone() } else { spec.dir.clone() }
+        if verb == "sessions" && (n == 0 || (n == 1 && args[1] == "--json")) { return sessions(runtime, n == 1)? }
+        if verb == "start" && n > 0 { return begin_sandbox(spec, args)? }
+        if verb == "start" { return start(spec)? }
+        if verb == "stop" && n == 0 { return stop_desktop(spec)? }
         if verb == "permissions" && (n == 0 || (n == 1 && args[1] == "--json")) { return permissions(dir, n == 1)? }
-        if n == 0 && (verb == "start" || verb == "status") {
-            return run(["systemctl", "--user", "--no-pager", verb, "agent-computer.service"])?
+        if verb == "status" && n == 0 { return run(["systemctl", "--user", "--no-pager", "status", spec.unit.clone()])? }
+        if verb == "status" && n == 1 && args[1] == "--json" {
+            let row = summary(spec, state_of(spec.unit))?
+            std.sys.Stdio.write_out("${std.json.encode(row)}\n")?
+            return 0
         }
         if n == 0 && (verb == "show" || verb == "hide" || verb == "toggle") {
-            if verb != "hide" && start()? != 0 { return 1 }
-            return workspace(verb)?
+            if verb != "hide" && start(spec)? != 0 { return 1 }
+            return workspace(verb, spec.workspace)?
         }
+        let notice = if name == "default" { "Agent needs help (Super + U)" } else { "Agent needs help (agent-computer show --session $name)" }
         if verb == "ask" && n == 1 {
-            return run(["notify-send", "--", "Agent needs help (Super + U)", args[1].clone()])?
+            return run(["notify-send", "--", notice, args[1].clone()])?
         }
         if verb == "ask" && n == 2 && args[2] == "--wait" {
-            let cmd = std.sys.argv_command(["notify-send", "--wait", "--urgency=critical", "--action=done=Done", "--", "Agent needs help (Super + U)", args[1].clone()])
+            let cmd = std.sys.argv_command(["notify-send", "--wait", "--urgency=critical", "--action=done=Done", "--", notice, args[1].clone()])
             cmd.stdout = .Capture
             cmd.stderr = .Inherit
             cmd.timeout_ns = 300000000000
@@ -72,19 +82,19 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os
             std.sys.Stdio.eprintln("No confirmation received")
             return 1
         }
-        if verb == "--serve" && n == 0 { return serve()? }
-        if verb == "--desktop" && n == 0 { return desktop()? }
-        if verb == "wait" || verb == "expect" { return assertion(args, runtime)? }
+        if verb == "--serve" && n == 0 { return serve(spec)? }
+        if verb == "--desktop" && n == 0 { return desktop(spec)? }
+        if verb == "wait" || verb == "expect" { return assertion(args, spec)? }
         if verb == "browser" {
             if std.sys.Fs.exists(policy_path(dir))? { std.sys.Stdio.eprintln("Browser profiles are unavailable in sandbox mode"); return 7 }
-            return browser(args, runtime)?
+            return browser(args, runtime, spec)?
         }
         if !host {
-            if verb == "--ready" { return ready(dir)? }
+            if verb == "--ready" { return ready(spec)? }
             if !valid_command(verb, n, args) { std.sys.Stdio.eprintln(USAGE); return 2 }
-            if start()? != 0 { return 1 }
+            if start(spec)? != 0 { return 1 }
             let .Some(session) = load_session(dir)? else { std.sys.Stdio.eprintln("No valid private desktop"); return 1 }
-            if verb == "launch" || verb == "run" { return launch(session, args)? }
+            if verb == "launch" || verb == "run" { return launch(spec, session, args)? }
             enter(session)?
             if verb == "resize" { return resize(args)? }
             if verb == "record" { return record(dir, args)? }

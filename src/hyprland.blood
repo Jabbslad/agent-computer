@@ -70,13 +70,13 @@ priv fn monitors() -> std.Vec<Monitor> needs { std.sys.Host } fails { std.sys.Io
     std.json.decode(ipc("j/monitors")?)?
 }
 
-priv fn workspace(verb: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad } {
+priv fn workspace(verb: str, name: str) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad } {
     let shown = false
     for screen in monitors()? {
-        if screen.specialWorkspace.name == "special:agent" { shown = true }
+        if screen.specialWorkspace.name == "special:$name" { shown = true }
     }
     if (verb == "show" && shown) || (verb == "hide" && !shown) { return 0 }
-    if ipc("/dispatch hl.dsp.workspace.toggle_special(\"agent\")")?.trim() == "ok" { 0 } else { 1 }
+    if ipc("/dispatch hl.dsp.workspace.toggle_special(\"$name\")")?.trim() == "ok" { 0 } else { 1 }
 }
 
 priv fn cursor() -> Point needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad } {
