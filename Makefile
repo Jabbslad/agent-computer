@@ -18,7 +18,7 @@ agent-computer-tests: $(wildcard tests/*.blood)
 archive: agent-computer
 	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@$(SOURCE_DATE_EPOCH) \
 		--transform='s|^|$(DIST)/|' -czf $(DIST).tar.gz \
-		agent-computer Makefile config skills LICENSE THIRD-PARTY-NOTICES README.md GUIDE.md docs/forbidden-button.png
+		agent-computer Makefile config skills LICENSE THIRD-PARTY-NOTICES README.md GUIDE.md docs/agent-computer.svg docs/forbidden-button.png
 	sha256sum $(DIST).tar.gz > $(DIST).tar.gz.sha256
 
 install: agent-computer
