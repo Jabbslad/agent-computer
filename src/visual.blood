@@ -1,0 +1,92 @@
+namespace computer
+
+priv fn resize(args: std.Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError, std.json.Bad } {
+    let screens = monitors()?
+    if screens.len() != 1 || screens[0].name != "WAYLAND-1" { return 7 }
+    let reset = args.len() == 2 && args[1] == "reset"
+    let width = if reset { 0 } else { std.num.parse_u64(args[1]) ?? 0 }
+    let height = if reset { 0 } else { std.num.parse_u64(args[2]) ?? 0 }
+    if !reset && (width < 320 || width > 7680 || height < 200 || height > 4320) { return 2 }
+    let factor: f64 = 1.0
+    if args.len() == 5 {
+        if args[3] != "--scale" { return 2 }
+        factor = std.num.parse_f64(args[4]) ?? 0.0
+        if !factor.is_finite() || factor < 1.0 || factor > 4.0 { return 2 }
+    }
+    let mode = if reset { "preferred" } else { "${width}x${height}@60" }
+    let cmd = "/eval hl.monitor({output=\"WAYLAND-1\",mode=\"$mode\",position=\"auto\",scale=$factor})"
+    if ipc(cmd)?.trim() != "ok" { return 1 }
+    for _i in 0..30 {
+        let current = monitors()?
+        if current.len() == 1 && (reset || (current[0].width == width.to_i64() && current[0].height == height.to_i64())) && (current[0].scale - factor).abs() < 0.001 { return 0 }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    std.sys.Stdio.eprintln("Compositor did not apply requested mode; inspect monitors or resize reset")
+    1
+}
+
+priv fn record(dir: str, args: std.Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let duration: u64 = 2000
+    let (pid, nonce) = std.sys.Fs.temp_seed("recording")
+    let file = "$dir/recording-$pid-$nonce.mkv"
+    let i: u64 = 1
+    while i < args.len() {
+        if i + 1 >= args.len() { return 2 }
+        let value = args[i + 1].clone()
+        if args[i] == "--duration" { duration = duration_ms(value) }
+        else if args[i] == "--out" && value.ends_with(".mkv") { file = value }
+        else { return 2 }
+        i += 2
+    }
+    if duration < 250 || duration > 60000 { return 2 }
+    if !reserve_output(file) { return 1 }
+    let keep = false
+    defer { if !keep { std.sys.Fs.remove(file) ?? () } }
+    let path = std.sys.Fs.resolve(file)?
+    let cmd = std.sys.argv_command(["wf-recorder", "-y", "-D", "-r", "60", "-c", "libx264", "-f", path])
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
+    let status = child.wait_within(duration * 1000000) ?? { std.sys.IoChild.abort(move child); return 1 }
+    if status is .None {
+        std.sys.Process.kill(child.pid().to_u64(), 2) ?? () // SIGINT flushes the muxer
+        let final = child.wait_within(5000000000) ?? { std.sys.IoChild.abort(move child); return 1 }
+        if final is .None { std.sys.IoChild.abort(move child); return 1 }
+    }
+    let exit = std.sys.IoChild.close_exit(move child)?
+    if exit != std.sys.Exit.Code(0) || std.sys.Fs.stat(file)?.len == 0 { return 1 }
+    keep = true
+    std.sys.Stdio.write_out("$file\n")?
+    0
+}
+
+priv fn frames(dir: str, args: std.Vec<str>) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    if args.len() < 2 || !args[1].ends_with(".mkv") { return 2 }
+    let path = std.sys.Fs.resolve(args[1])?
+    if std.sys.Fs.stat(path)?.kind != std.sys.FileKind.File { return 2 }
+    let interval: u64 = 50
+    let (pid, nonce) = std.sys.Fs.temp_seed("frames")
+    let folder = "$dir/frames-$pid-$nonce"
+    let i: u64 = 2
+    while i < args.len() {
+        if i + 1 >= args.len() { return 2 }
+        let value = args[i + 1].clone()
+        if args[i] == "--interval" { interval = duration_ms(value) }
+        else if args[i] == "--out" && value != "" { folder = value }
+        else { return 2 }
+        i += 2
+    }
+    if interval < 16 || interval > 60000 || folder.contains("%") { return 2 }
+    std.sys.Fs.create_dir_mode(folder, 0o700)?
+    let dest = std.sys.Fs.resolve(folder)?
+    if dest.contains("%") { return 2 }
+    let cmd = std.sys.argv_command(["ffmpeg", "-nostdin", "-v", "error", "-n", "-protocol_whitelist", "file", "-f", "matroska", "-i", path,
+        "-an", "-vf", "fps=1000/$interval", "-frames:v", "600", "$dest/frame-%04d.png"])
+    cmd.stderr = .Inherit
+    cmd.timeout_ns = 120000000000
+    let output = std.sys.Process.run_status(cmd)?
+    if output.status != std.sys.Exit.Code(0) || !std.sys.Fs.exists("$dest/frame-0001.png")? {
+        std.sys.Stdio.eprintln("Frame extraction failed; check $dest for partial output")
+        return 1
+    }
+    std.sys.Stdio.write_out("$dest\n")?
+    0
+}

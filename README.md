@@ -7,7 +7,7 @@ A command-line desktop for coding agents on Hyprland. The first GUI command star
 ## Requirements
 
 - Linux with systemd user services, a running Hyprland 0.57+ Lua session, and GPU support for nested Wayland rendering. The user manager must have `WAYLAND_DISPLAY` in its environment. No fallback to the user's display on startup failure.
-- Hyprland and `hyprctl`, D-Bus (`dbus-run-session`, `dbus-update-activation-environment`), `grim` for capture fallback, `notify-send`, libpng 1.6, libxkbcommon, GLib and AT-SPI 2 including `at-spi2-registryd`. The Nix package supplies these tools, but does not install a host compositor session.
+- Hyprland and `hyprctl`, D-Bus (`dbus-run-session`, `dbus-update-activation-environment`), `grim` for capture fallback, `wf-recorder` with libx264 and `ffmpeg` for motion tests, `notify-send`, libpng 1.6, libxkbcommon, GLib and AT-SPI 2 including `at-spi2-registryd`. The Nix package supplies these tools, but does not install a host compositor session.
 - Native x86-64 and ARM64 Linux flake outputs. Use a native builder for each architecture.
 
 ## Nix and Home Manager
@@ -66,6 +66,32 @@ agent-computer --help
 `controls`, `read` and `press LABEL` use the nested accessibility bus. Some apps do not expose a tree; use screenshots and `click X Y` instead. Window screenshots crop visible pixels and can include overlapping content. `--foreground` permits only `windows`, `monitors`, `layers` and `screenshot` on the live session. Ask before inspecting it. Remove screenshots after review.
 
 The desktop survives the agent exiting. `agent-computer stop` closes it and its managed apps; save work first. For startup failures see `journalctl --user -u agent-computer.service -b`. `doctor` doesn't test GPU buffer sharing, verify a keybinding, or guarantee that a particular app supports accessibility.
+
+## Visual regression checks (0.7)
+
+```sh
+agent-computer screenshot --out before.png
+# Interact with the private desktop, wait for the expected state, then:
+agent-computer screenshot --out after.png
+agent-computer compare before.png after.png --tolerance 4 --max-percent 0.1 --out diff.png
+```
+
+`compare` runs locally without starting a desktop. Supply equal-sized regular PNG files (up to 32 megapixels each). It prints JSON with changed and compared pixel counts, the percentage changed, pixels outside the allowed area, and bounding boxes grouped by adjoining 16-pixel tiles. The optional diff shows changes in magenta. Exit `0` means pass, `3` means a mismatch, `2` means invalid options, and `1` indicates an operational failure.
+
+- `--tolerance N` ignores per-channel RGBA differences up to N (0–255). Default is exact.
+- Repeat `--ignore X,Y,W,H` to omit dynamic regions, e.g. the clock. Coordinates are PNG pixels, not desktop coordinates.
+- `--within X,Y,W,H` permits changes only in a specific rectangle. `--max-percent N` caps the percentage changed across all non-ignored pixels. Default is 0%, or 100% with `--within`.
+- Use new paths: existing images and recordings are not overwritten. A visual match does not prove a control works. Accessibility updates can precede rendering: for animated controls compare consecutive captures of the affected region or check the final recorded frames.
+
+```sh
+agent-computer resize 1280 720 --scale 1.25
+agent-computer monitors
+agent-computer resize reset
+agent-computer record --duration 2s --out motion.mkv
+agent-computer frames motion.mkv --interval 50ms --out frames
+```
+
+Resize changes the single nested `WAYLAND-1` output, not the host. Reset returns to preferred mode at scale 1. Recording captures the **entire nested output**, without audio, for 250 ms–60 s. Start it in parallel with the action under test. Extract up to 600 frames per invocation into a new directory. Defaults are 2 s and 50 ms. Omit `--out` to print a temporary path. Frame extraction can consume substantial disk space; use trusted recordings, keep captures short and remove artifacts after inspection. `--foreground` does not allow resizing or recording.
 
 ## Waits and assertions (0.3)
 

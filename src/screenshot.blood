@@ -1,5 +1,14 @@
 namespace computer
 
+priv fn reserve_output(file: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let fd = std.sys.Fs.open(file, .CreateNew) ?? {
+        std.sys.Stdio.eprintln("Cannot create $file; choose a new, writable output path")
+        return false
+    }
+    std.sys.Fs.close_quiet(move fd)
+    true
+}
+
 priv fn digits(s: str) -> bool {
     for i in 0..s.len() {
         if !std.text.is_ascii_digit(s.byte(i)) { return false }
@@ -32,6 +41,7 @@ priv fn screenshot(dir: str, args: std.Vec<str>, first: u64) -> u8 needs { std.s
     let geometry = ""
     let output = ""
     let factor: f64 = 1.0
+    let destination = ""
     let target = false
     let scaled = false
     let i = first
@@ -40,6 +50,11 @@ priv fn screenshot(dir: str, args: std.Vec<str>, first: u64) -> u8 needs { std.s
         let option = args[i].clone()
         let value = args[i + 1].clone()
         i += 2
+        if option == "--out" {
+            if destination != "" || !value.ends_with(".png") || value.starts_with("-") { return 2 }
+            destination = value
+            continue
+        }
         if option == "--scale" {
             if scaled || !scale(value) { return 2 }
             scaled = true
@@ -70,9 +85,8 @@ priv fn screenshot(dir: str, args: std.Vec<str>, first: u64) -> u8 needs { std.s
     let screens = monitors()?
     let native = first == 1 && screens.len() == 1 && screens[0].x == 0 && screens[0].y == 0 && screens[0].scale == 1.0 && (output == "" || screens[0].name == output)
     let (pid, nonce) = std.sys.Fs.temp_seed("agent-shot")
-    let file = "$dir/agent-shot-$pid-$nonce.png"
-    let fd = std.sys.Fs.open(file, .CreateNew)?
-    std.sys.Fs.close_quiet(move fd)
+    let file = if destination == "" { "$dir/agent-shot-$pid-$nonce.png" } else { destination }
+    if !reserve_output(file) { return 1 }
     cmd.push(file.clone())
     let captured = native && (native_shot(file, geometry, factor) ?? false)
     let status: u8 = if captured { 0 } else { run(cmd) ?? 1 }

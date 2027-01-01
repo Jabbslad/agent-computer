@@ -2,6 +2,9 @@ namespace computer
 
 // libpng simplified API, PNG_IMAGE_VERSION 1. Layout is the public LP64 png_image.
 priv extern service Png {
+    fn begin(@ptr mut image: [u8], file: std.ffi.CStr) -> i32 = "png_image_begin_read_from_file"
+    fn finish(@ptr mut image: [u8], background: u64, @ptr mut pixels: [u8], stride: i32, palette: u64) -> i32 = "png_image_finish_read"
+    fn free(@ptr mut image: [u8]) = "png_image_free"
     fn write(@ptr mut image: [u8], file: std.ffi.CStr, convert: i32, @ptr pixels: [u8], stride: i32, palette: u64) -> i32 = "png_image_write_to_file"
 }
 

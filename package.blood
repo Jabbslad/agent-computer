@@ -1,6 +1,6 @@
 Package {
     name: "computer"
-    version: "0.6.0"
+    version: "0.7.0"
     entry: "computer.main"
     ffi: Ffi {
         symbols: ["atspi_*", "g_free", "g_strdup", "g_memdup2", "sendmsg", "xkb_*", "png_image_*",  "g_object_unref", "setenv", "unsetenv", "umask", "alarm", "g_timeout_add", "g_source_remove", "g_main_loop_*", "g_boxed_free", "ac_event", "ac_tick"]

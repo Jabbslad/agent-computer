@@ -9,6 +9,8 @@
   glib,
   dbus,
   grim,
+  ffmpeg-headless,
+  wf-recorder,
   hyprland,
   libnotify,
   systemd,
@@ -30,6 +32,8 @@ let
   tools = lib.makeBinPath [
     dbus
     grim
+    ffmpeg-headless
+    wf-recorder
     hyprland
     libnotify
     systemd
@@ -43,7 +47,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "agent-computer";
-  version = "0.6.0";
+  version = "0.7.0";
   src = ../.;
   buildInputs = libraries;
   nativeBuildInputs = [
