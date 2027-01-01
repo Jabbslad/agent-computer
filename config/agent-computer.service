@@ -4,9 +4,11 @@ PartOf=graphical-session.target hyprland-session.target
 
 [Service]
 Type=exec
+KillMode=mixed
 RuntimeDirectory=ac
 RuntimeDirectoryMode=0700
 ExecStart=/usr/local/bin/agent-computer --serve
 ExecStartPost=/usr/local/bin/agent-computer --ready
+ExecStop=/usr/local/bin/agent-computer --end
 TimeoutStartSec=15
 TimeoutStopSec=5

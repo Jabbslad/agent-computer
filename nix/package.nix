@@ -49,7 +49,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "agent-computer";
-  version = "0.9.0";
+  version = "1.0.0";
   src = ../.;
   buildInputs = libraries;
   nativeBuildInputs = [
@@ -63,8 +63,7 @@ stdenv.mkDerivation {
     tar -xzf ${blood} -C ../compiler
     patchelf --set-interpreter ${stdenv.cc.bintools.dynamicLinker} ../compiler/blood
     substituteInPlace src/doctor.blood \
-      --replace-fail 'TOOL_PATH: str = ""' 'TOOL_PATH: str = "${tools}:${at-spi2-core}/libexec"' \
-      --replace-fail 'SPI_DATA: str = ""' 'SPI_DATA: str = "${at-spi2-core}/share"'
+      --replace-fail 'TOOL_PATH: str = ""' 'TOOL_PATH: str = "${tools}:${at-spi2-core}/libexec"'
     export NIX_LDFLAGS="$NIX_LDFLAGS -rpath ${lib.makeLibraryPath libraries}"
     ../compiler/blood lint
     make BLOOD=../compiler/blood
@@ -79,11 +78,15 @@ stdenv.mkDerivation {
     '
   '';
   installPhase = ''
-    make install BLOOD=../compiler/blood PREFIX="$out"
+    make install BLOOD=../compiler/blood PREFIX="$out" SPI_DATA=${at-spi2-core}/share
   '';
   doInstallCheck = true;
   installCheckPhase = ''
     $out/bin/agent-computer --help
+    test "$($out/bin/agent-computer --version)" = "agent-computer $version"
+    grep -F "version: \"$version\"" package.blood
+    $out/bin/agent-computer capabilities --json | grep -F '"schema":1'
+    if $out/bin/agent-computer --session ../host windows; then exit 1; else test $? = 2; fi
     if $out/bin/agent-computer --foreground click 0 0; then exit 1; else test $? = 2; fi
     if $out/bin/agent-computer wait window test --timeout 0s --json >report; then exit 1; else test $? = 2; fi
     grep -F '"status":"invalid_arguments"' report

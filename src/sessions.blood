@@ -48,6 +48,9 @@ priv fn state_of(unit: str) -> str needs { std.sys.Process } {
 priv struct KeyboardLayout { str: str }
 
 priv fn start(spec: Desktop) -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    // Every caller that sends input validates the session sockets again.
+    // Skip a systemctl process on warm calls, but not during ExecStartPost.
+    if std.sys.Fs.exists("${spec.dir}/ready")? && std.sys.Fs.exists("${spec.dir}/session")? { return 0 }
     if spec.name == "default" { return run(["systemctl", "--user", "start", spec.unit.clone()])? }
     let lock = std.sys.Fs.lock_path("${spec.dir}.start")?
     defer std.sys.Fs.Lock.release(move lock)
@@ -60,8 +63,9 @@ priv fn start(spec: Desktop) -> u8 needs { std.sys.Host } fails { std.sys.IoErro
     run(["systemd-run", "--user", "--collect", "--quiet", "--unit=${spec.unit}", "--service-type=exec",
         "--setenv=AGENT_KEYBOARD=${layout.str}", "--property=PartOf=graphical-session.target hyprland-session.target",
         "--property=RuntimeDirectory=${spec.leaf}", "--property=RuntimeDirectoryMode=0700",
-        "--property=TimeoutStartSec=15", "--property=TimeoutStopSec=5",
+        "--property=KillMode=mixed", "--property=TimeoutStartSec=15", "--property=TimeoutStopSec=5",
         "--property=ExecStartPost=$exe --session ${spec.name} --ready",
+        "--property=ExecStop=$exe --session ${spec.name} --end",
         "--expand-environment=no", "--", exe, "--session", spec.name.clone(), "--serve"])?
 }
 

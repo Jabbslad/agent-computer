@@ -99,7 +99,10 @@ priv fn compositor_wait(c: Condition, path: str, deadline: u64) -> u8 needs { st
         if code != 5 { return code }
         let now = std.sys.Clock.now()
         if now >= deadline { return 5 }
-        if std.sys.Poll.wait(mut poll, mut ready, .Some(deadline - now))? > 0 {
+        // A focus event can precede the updated activewindow reply. Recheck
+        // only while waiting, even if no further events arrive.
+        let interval = if deadline - now > 500000000 { 500000000 } else { deadline - now }
+        if std.sys.Poll.wait(mut poll, mut ready, .Some(interval))? > 0 {
             bytes.clear()
             if std.sys.Net.recv(fd, mut bytes)? == 0 { return 1 }
         }

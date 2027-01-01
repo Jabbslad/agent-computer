@@ -2,13 +2,14 @@
 
 A command-line desktop for coding agents on Hyprland. The first GUI command starts a nested Hyprland instance on the `special:agent` workspace. It has a separate Wayland socket, pointer, keyboard focus, clipboard and D-Bus session. Show it to help, then hide it without closing its applications. No agent-specific extension or always-running automation daemon is required.
 
-**This is input separation, not a security sandbox.** Programs run as your user, can access your files and hardware, and may connect to existing app instances. Use a fresh browser profile and never send credentials via arguments. The host rule matches Aquamarine's default class and title, so another nested Hyprland with the same identity can also land on the agent workspace.
+**Default mode provides input separation, not a security sandbox.** Programs run as your user, can access your files and hardware, and may connect to existing app instances. Use a fresh browser profile and never send credentials via arguments. The host rule matches Aquamarine's default class and title, so another nested Hyprland with the same identity can also land on the agent workspace.
 
 ## Requirements
 
 - Linux with systemd user services, a running Hyprland 0.57+ Lua session, and GPU support for nested Wayland rendering. The user manager must have `WAYLAND_DISPLAY` in its environment. No fallback to the user's display on startup failure.
 - Hyprland and `hyprctl`, D-Bus (`dbus-run-session`, `dbus-update-activation-environment`), `grim` for capture fallback, `wf-recorder` with libx264 and `ffmpeg` for motion tests, `notify-send`, libpng 1.6, libxkbcommon, GLib and AT-SPI 2 including `at-spi2-registryd`. The Nix package supplies these tools, but does not install a host compositor session.
-- Native x86-64 and ARM64 Linux flake outputs. Use a native builder for each architecture.
+- Native x86-64 and ARM64 Linux flake outputs. Use a native builder for each architecture. Restricted launches additionally require Bubblewrap with `--disable-userns` support.
+- The nested D-Bus session only activates AT-SPI. Host desktop portals and keyring activation are deliberately excluded, so portal-dependent operations may be unavailable.
 
 ## Nix and Home Manager
 
@@ -47,7 +48,7 @@ make install PREFIX="$HOME/.local"
 systemctl --user daemon-reload
 ```
 
-Put `~/.local/bin` on your PATH. Load `~/.local/share/agent-computer/host.lua` in the host Hyprland config and add the keybinding above. For example, `dofile(os.getenv("HOME") .. "/.local/share/agent-computer/host.lua")`. Install the skill in your agent's discovery directory if desired. Set `Environment=AGENT_KEYBOARD=gb` under `[Service]` in a user unit override to change the default US layout. No `systemctl enable` is needed. For distro packaging use `make install PREFIX=/usr DESTDIR=...`.
+Put `~/.local/bin` on your PATH. Load `~/.local/share/agent-computer/host.lua` in the host Hyprland config and add the keybinding above. For example, `dofile(os.getenv("HOME") .. "/.local/share/agent-computer/host.lua")`. Install the skill in your agent's discovery directory if desired. Set `Environment=AGENT_KEYBOARD=gb` under `[Service]` in a user unit override to change the default US layout. No `systemctl enable` is needed. For distro packaging use `make install PREFIX=/usr DESTDIR=...`. If the accessibility service file is not in `/usr/share/dbus-1/services`, set `SPI_DATA` to the appropriate share directory when installing.
 
 ## Try it
 
@@ -66,6 +67,26 @@ agent-computer --help
 `controls`, `read` and `press LABEL` use the nested accessibility bus. Some apps do not expose a tree; use screenshots and `click X Y` instead. Window screenshots crop visible pixels and can include overlapping content. `--foreground` permits only `windows`, `monitors`, `layers` and `screenshot` on the live session. Ask before inspecting it. Remove screenshots after review.
 
 The desktop survives the agent exiting. `agent-computer stop` closes it and its managed apps; save work first. For startup failures see `journalctl --user -u agent-computer.service -b`. `doctor` doesn't test GPU buffer sharing, verify a keybinding, or guarantee that a particular app supports accessibility.
+
+## CLI contract and verification (1.0)
+
+`agent-computer --version --json` and `capabilities --json` print version, schema, command names, compositor, foreground-input policy and Bubblewrap discovery without starting a session. Discovery is not proof of isolation: use `doctor --security`. Within schema 1, clients should ignore added fields. `sessions --json` returns an array; `status --json` and `permissions --json` return objects. `snapshot --json` emits one object per line. `windows`, `layers` and `monitors` pass through compositor JSON, whose fields follow Hyprland, not the CLI schema. Image and video commands print paths, not encoded media. Keep stderr separate.
+
+Exit 0 means success. General failures return nonzero. Use the documented `expect`/`wait` result codes for assertions; `compare` exits 3 for a mismatch, `--require-sandbox` refuses private launches with 6, and unsupported features may return 7. `run` can also return the child process's status. `launch` is asynchronous: wait for the expected application state.
+
+From a checkout, run:
+
+```sh
+nix flake check
+nix build --rebuild --no-link
+binary=$(nix build --no-link --print-out-paths)/bin/agent-computer
+nix develop .#tests -c python3 -B tests/live.py "$binary" --repeat 100
+nix develop .#tests -c python3 -B tests/benchmark.py "$binary" --samples 20
+```
+
+The last two commands need a live compatible Hyprland session and the host rule. They use random disposable desktops, never the default. The live suite checks synthetic credentials, mount permissions, changed grants, loopback isolation, separate clipboards, GUI interactions and display scaling. It tests specific behaviors, not sandbox completeness. The benchmark prints JSON lines for warm windows, accessibility, screenshot and key operations, with latency, CPU usage, separate GNU time RSS samples and raw output sizes. Byte counts are not model token counts. `--reference PATH` optionally benchmarks a trusted CLI accepting `computer VERB --foreground --json` against the same disposable display. Results are hardware-specific.
+
+For releases, match the version in `package.blood`, `src/main.blood` and `nix/package.nix`, check the live suite and push a matching `vX.Y.Z` tag. CI rebuilds on native x86-64 and ARM64 runners, checks the schema, and creates a source release only after both jobs succeed. Hardware-dependent tests are not run on hosted CI.
 
 ## Concurrent desktops (0.9)
 
@@ -92,12 +113,12 @@ Use `agent-computer doctor --security` to probe Bubblewrap and user namespaces. 
 ```sh
 agent-computer start --sandbox --read-only "$HOME/dev/reference" --read-write "$HOME/dev/application"
 agent-computer permissions --json
-agent-computer run ls /projects/0
-agent-computer launch PROGRAM
+agent-computer run --require-sandbox ls /projects/0
+agent-computer launch --require-sandbox PROGRAM
 agent-computer stop
 ```
 
-`launch` starts a transient service. `run` waits and returns its output/status. The sandbox policy applies to apps started by these commands, **not the agent itself, the trusted compositor, or other programs run by your account**. A failed namespace setup does not retry outside Bubblewrap. Stop before changing modes. `stop` clears the policy; ordinary on-demand startup is private, not sandboxed.
+`launch` starts a transient service. `run` waits and returns its output/status. Put `--require-sandbox` before the executable to refuse private mode, including after a session has stopped. The sandbox policy applies to apps started by these commands, **not the agent itself, the trusted compositor, or other programs run by your account**. A failed namespace setup does not retry outside Bubblewrap. Stop before changing modes. `stop` clears the policy; ordinary on-demand startup is private, not sandboxed.
 
 Each restricted launch gets an empty environment rebuilt from an allowlist, a temporary home, private PID, mount, IPC and network namespaces, minimal `/dev`, software rendering and the nested Wayland socket. No host session bus, compositor IPC, GPU, home mount or inherited accessibility bus. AT-SPI and managed browser profiles are unavailable in this mode. System executables and libraries (including the world-readable Nix store) are mounted read-only. Bubblewrap with `--disable-userns` and unprivileged user namespaces are required. Applications needing additional namespaces or hardware can fail.
 
@@ -148,7 +169,7 @@ agent-computer wait gone firefox
 - `control` matches an exact accessible name. `text` searches accessible names and the first 4,096 characters of accessible text fields by case-sensitive substring, excluding password text roles. These checks span the nested accessibility tree, not just the focused window. They cannot see pixels or content that an app doesn't expose. Don't pass sensitive text as arguments.
 - Append `--not` to negate a condition. A failed observation is not proof of absence. `wait` defaults to five seconds after session setup. `--timeout` takes a positive whole number with `ms` or `s` (up to one hour). Desktop startup and an in-flight system call can add time to the elapsed duration.
 
-Hyprland waits subscribe to compositor events before checking state. Accessibility waits use AT-SPI notifications and recheck every 500 ms if apps omit events. No background watcher stays running.
+Hyprland waits subscribe to compositor events before checking state. Accessibility waits use AT-SPI notifications. Both recheck after 500 ms of silence in case state changed without an event. No background watcher stays running.
 
 For these two commands, `--json` prints one result on stdout without repeating the search text. Exit codes: `0` matched, `1` observation failed, `2` invalid arguments, `3` assertion failed, `5` timeout. Without `--json`, success is silent and errors go to stderr.
 

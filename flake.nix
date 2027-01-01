@@ -17,6 +17,23 @@
       checks = eachSystem (system: {
         inherit (self.packages.${system}) default;
       });
+      devShells = eachSystem (
+        system:
+        let
+          pkgs = nixpkgs.legacyPackages.${system};
+        in
+        {
+          tests = pkgs.mkShellNoCC {
+            packages = with pkgs; [
+              python3
+              zenity
+              wl-clipboard
+              time
+              libxkbcommon
+            ];
+          };
+        }
+      );
       homeManagerModules.default = import ./nix/home-manager.nix;
     };
 }

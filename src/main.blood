@@ -1,6 +1,7 @@
 namespace computer
 
-priv const USAGE: str = "agent-computer [--session NAME] sessions [--json] | status [--json] | doctor [--security] | start [--sandbox [--network] [--read-only DIR | --read-write DIR]...]\n  permissions [--json] | stop | status | show | hide | toggle | ask MESSAGE [--wait]\n  [--foreground] windows|monitors|layers|screenshot [--region X,Y,W,H | --window CLASS_OR_ADDRESS | --monitor NAME] [--scale N] [--out FILE.png]\n  compare BEFORE.png AFTER.png [--tolerance 0..255] [--ignore X,Y,W,H] [--within X,Y,W,H] [--max-percent N] [--out DIFF.png]\n  record [--duration 2s] [--out FILE.mkv] | frames FILE.mkv [--interval 50ms] [--out NEW_DIR]\n  resize WIDTH HEIGHT [--scale N] | resize reset\n  expect|wait window|gone|focused|layer|control|text VALUE [--not] [--json] [--timeout 5s (wait only)]\n  browser [--firefox] [--temporary] [URL | --stop | --reset]\n  launch PROGRAM [ARGS...] | run PROGRAM [ARGS...] | watch | focus CLASS_OR_ADDRESS\n  snapshot [--interactive] [--role ROLE] [--find TEXT] [--diff] [--json] [--window TARGET]\n  controls | read | press NAME_OR_ID | fill NAME_OR_ID TEXT | clear NAME_OR_ID [--window TARGET]\n  type TEXT | key [MOD+...]KEY | move X Y | click X Y | drag X1 Y1 X2 Y2 | scroll Y\n  Append --window CLASS_OR_ADDRESS to input commands for verified focus and window-local coordinates.\n"
+priv const VERSION: str = "1.0.0"
+priv const USAGE: str = "agent-computer [--session NAME] COMMAND\n  --version [--json] | capabilities [--json] | doctor [--security] | sessions [--json]\n  start [--sandbox [--network] [--read-only DIR | --read-write DIR]...]\n  permissions [--json] | stop | status [--json] | show | hide | toggle | ask MESSAGE [--wait]\n  [--foreground] windows|monitors|layers|screenshot [--region X,Y,W,H | --window CLASS_OR_ADDRESS | --monitor NAME] [--scale N] [--out FILE.png]\n  compare BEFORE.png AFTER.png [--tolerance 0..255] [--ignore X,Y,W,H] [--within X,Y,W,H] [--max-percent N] [--out DIFF.png]\n  record [--duration 2s] [--out FILE.mkv] | frames FILE.mkv [--interval 50ms] [--out NEW_DIR]\n  resize WIDTH HEIGHT [--scale N] | resize reset\n  expect|wait window|gone|focused|layer|control|text VALUE [--not] [--json] [--timeout 5s (wait only)]\n  browser [--firefox] [--temporary] [URL | --stop | --reset]\n  launch|run [--require-sandbox] PROGRAM [ARGS...] | watch | focus CLASS_OR_ADDRESS\n  snapshot [--interactive] [--role ROLE] [--find TEXT] [--diff] [--json] [--window TARGET]\n  controls | read | press NAME_OR_ID | fill NAME_OR_ID TEXT | clear NAME_OR_ID [--window TARGET]\n  type TEXT | key [MOD+...]KEY | move X Y | click X Y | drag X1 Y1 X2 Y2 | scroll Y\n  Append --window CLASS_OR_ADDRESS to input commands for verified focus and window-local coordinates.\n"
 
 priv fn run(argv: std.Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command(argv)
@@ -45,6 +46,17 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os
         }
         let verb = args[i].clone()
         let n = args.len() - i - 1
+        if verb == "--version" || verb == "capabilities" {
+            if n > 1 || (n == 1 && args[1] != "--json") { return 2 }
+            if verb == "--version" && n == 0 { std.sys.Stdio.write_out("agent-computer $VERSION\n")?; return 0 }
+            let info = Metadata { version: VERSION, schema: 1, compositor: "hyprland", foreground_input: false,
+                commands: ["doctor", "capabilities", "sessions", "start", "stop", "status", "permissions", "show", "hide", "toggle", "ask",
+                    "launch", "run", "windows", "monitors", "layers", "watch", "snapshot", "controls", "read", "expect", "wait", "focus",
+                    "press", "fill", "clear", "move", "click", "scroll", "drag", "type", "key", "browser", "screenshot", "compare", "record", "frames", "resize"],
+                bubblewrap: std.sys.which("bwrap", .BinaryOnly) is .Some(_) }
+            std.sys.Stdio.write_out("${std.json.encode(info)}\n")?
+            return 0
+        }
         if verb == "compare" { return compare(args)? }
         if verb == "frames" { return frames(std.os.env("XDG_RUNTIME_DIR") ?? ".", args)? }
         if verb == "doctor" && n == 0 { return doctor()? }
@@ -82,6 +94,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os
             std.sys.Stdio.eprintln("No confirmation received")
             return 1
         }
+        if verb == "--end" && n == 0 { return end_session(spec)? }
         if verb == "--serve" && n == 0 { return serve(spec)? }
         if verb == "--desktop" && n == 0 { return desktop(spec)? }
         if verb == "wait" || verb == "expect" { return assertion(args, spec)? }
@@ -113,6 +126,16 @@ pub fn main() -> u8 fails { std.sys.IoError, std.json.Bad, std.Malformed, std.os
         std.sys.Stdio.eprintln(USAGE)
         return 2
     }
+}
+
+@derive(std.Json)
+priv struct Metadata {
+    version: str
+    schema: u64
+    compositor: str
+    foreground_input: bool
+    commands: std.Vec<str>
+    bubblewrap: bool
 }
 
 priv fn semantic_command(verb: str) -> bool {

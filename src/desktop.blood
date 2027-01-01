@@ -30,12 +30,12 @@ priv fn serve(spec: Desktop) -> u8 needs { std.sys.Host, Posix, std.mem.Arena } 
     let _bus = Posix.unset(c"DBUS_SESSION_BUS_ADDRESS")?
     set_var(c"WAYLAND_DISPLAY", "$runtime/$display")?
     set_var(c"XDG_RUNTIME_DIR", dir)?
-    if SPI_DATA != "" {
-        let data = std.os.env("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
-        set_var(c"XDG_DATA_DIRS", "$SPI_DATA:$data")?
-    }
+    set_var(c"HYPRLAND_NO_SD_VARS", "1")?
+    set_var(c"HYPRLAND_NO_SD_TARGET", "1")?
+    set_var(c"HYPRLAND_NO_SD_NOTIFY", "1")?
+    let config = std.path.join(std.path.parent(desktop_config()?) ?? ".", "desktop.conf")
     if spec.name != "default" { set_var(c"AGENT_NAMED_DESKTOP", "1")? }
-    run(["dbus-run-session", "--", std.sys.Process.self_path()?, "--session", spec.name.clone(), "--desktop"])?
+    run(["dbus-run-session", "--config-file=$config", "--", std.sys.Process.self_path()?, "--session", spec.name.clone(), "--desktop"])?
 }
 
 priv fn desktop(spec: Desktop) -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.sys.IoError, std.Malformed, std.os.Errno } {
@@ -101,10 +101,25 @@ priv fn ready(spec: Desktop) -> u8 needs { std.sys.Host, Posix, std.mem.Arena } 
     enter(s)?
     for monitor in monitors()? {
         if monitor.name != "FALLBACK" {
-            return run(["dbus-update-activation-environment", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "XDG_RUNTIME_DIR"])?
+            let code = run(["dbus-update-activation-environment", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "XDG_RUNTIME_DIR"])?
+            if code == 0 { std.sys.Fs.write_atomic("$dir/ready", s.instance)? }
+            return code
         }
     }
     1
+}
+
+// Give Hyprland a chance to disconnect clients before systemd tears down the bus.
+priv fn end_session(spec: Desktop) -> u8 needs { std.sys.Host, Posix, std.mem.Arena } fails { std.Malformed, std.os.Errno } {
+    if (std.os.env("RUNTIME_DIRECTORY") ?? "") != spec.dir { return 1 }
+    let .Some(s) = load_session(spec.dir) ?? .None else { return 0 }
+    enter(s)?
+    let _reply = ipc("/dispatch hl.dsp.exit()", std.sys.Clock.now() + 1000000000) ?? ""
+    for _i in 0..40 {
+        if !socket("${s.dir}/${s.display}") { break }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    0
 }
 
 // Start applications from the user manager, not the agent's credential-bearing environment.
@@ -112,8 +127,15 @@ priv fn launch(spec: Desktop, s: Session, args: std.Vec<str>, options: std.Vec<s
     let lock = std.sys.Fs.lock_path("${s.dir}.launch")?
     defer std.sys.Fs.Lock.release(move lock)
     let .Some(policy) = policy_for(s.dir)? else { std.sys.Stdio.eprintln("Invalid sandbox policy"); return 1 }
-    let .Some(program) = std.sys.which(args[1], .AllowScripts) else {
-        std.sys.Stdio.eprintln("Program not found: ${args[1]}")
+    let require_sandbox = args[1] == "--require-sandbox"
+    let index: u64 = if require_sandbox { 2 } else { 1 }
+    if args.len() <= index { return 2 }
+    if require_sandbox && policy.mode != "sandbox" {
+        std.sys.Stdio.eprintln("Sandbox required: refusing to launch in private mode")
+        return 6
+    }
+    let .Some(program) = std.sys.which(args[index], .AllowScripts) else {
+        std.sys.Stdio.eprintln("Program not found: ${args[index]}")
         return 1
     }
     let cmd: std.Vec<str> = ["systemd-run", "--user", "--collect", "--quiet", "--service-type=exec",
@@ -150,7 +172,7 @@ priv fn launch(spec: Desktop, s: Session, args: std.Vec<str>, options: std.Vec<s
         cmd.push("--")
         cmd.push(program)
     }
-    for i in 2..args.len() { cmd.push(args[i].clone()) }
+    for i in index + 1..args.len() { cmd.push(args[i].clone()) }
     run(cmd)?
 }
 
