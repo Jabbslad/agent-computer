@@ -1,0 +1,111 @@
+namespace computer
+
+// A drag needs one persistent virtual pointer from press to release. Only the
+// little-endian Linux targets in the flake and one scale-1 output are supported.
+priv const POINTER_MANAGER: str = "zwlr_virtual_pointer_manager_v1"
+
+priv fn request(mut b: std.bytes.Bytes, object: u32, opcode: u32, words: [u32]) {
+    b.push_u32_le(object)
+    b.push_u32_le(((8 + 4 * words.len()).to_u32() << 16) | opcode)
+    for word in words { b.push_u32_le(word) }
+}
+
+// Read through wl_callback.done, accounting for split or coalesced socket reads.
+priv fn roundtrip(fd: std.os.Fd, callback: u32) -> u32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let offset: u64 = 0
+    let manager: u32 = 0
+    while buf.len() < 1048576 {
+        if std.sys.Net.recv(fd, mut buf)? == 0 { return 0 }
+        let data = buf.view_of()
+        while offset + 8 <= data.len() {
+            let obj = std.bytes.load_u32_le(data, offset)
+            let header = std.bytes.load_u32_le(data, offset + 4)
+            let length = (header >> 16).to_u64()
+            if length < 8 || length % 4 != 0 { return 0 }
+            let end = offset + length
+            if end > data.len() { break }
+            if (header & 65535) == 0 {
+                if obj == 1 { return 0 }
+                if obj == callback { return if callback == 3 { manager } else { 1 } }
+                if obj == 2 && length >= 20 + POINTER_MANAGER.len() + 1 && std.bytes.load_u32_le(data, offset + 12).to_u64() == POINTER_MANAGER.len() + 1 {
+                    if std.bytes.starts_with(data[offset + 16..end], POINTER_MANAGER) {
+                        manager = std.bytes.load_u32_le(data, offset + 8)
+                    }
+                }
+            }
+            offset = end
+        }
+    }
+    0
+}
+
+priv fn timestamp() -> u32 needs { std.sys.Clock } {
+    ((std.sys.Clock.now() / 1000000) & 0xffffffff).to_u32()
+}
+
+priv fn drag(p: Point, q: Point, target: std.Option<Window>) -> u8 needs { std.sys.Host, Posix } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    let screens = monitors()?
+    if screens.len() != 1 || screens[0].scale != 1.0 || screens[0].x != 0 || screens[0].y != 0 {
+        std.sys.Stdio.eprintln("Drag requires a single unscaled agent display")
+        return 7
+    }
+    let width = screens[0].width
+    let height = screens[0].height
+    for point in [p, q] {
+        if point.x < 0 || point.y < 0 || point.x >= width || point.y >= height { return 2 }
+    }
+    let _guard = Posix.alarm(5)
+    let dir = std.os.env("XDG_RUNTIME_DIR") ?? ""
+    let display = std.os.env("WAYLAND_DISPLAY") ?? ""
+    let fd = std.sys.Unix.connect("$dir/$display")?
+    defer std.sys.Fs.close_quiet(move fd)
+    let b = std.bytes.Bytes.new()
+    request(mut b, 1, 1, [2]) // get_registry
+    request(mut b, 1, 0, [3]) // sync
+    std.sys.Net.send(fd, b.view_of())?
+    let manager = roundtrip(fd, 3)?
+    if manager == 0 { std.sys.Stdio.eprintln("Virtual pointer unavailable"); return 7 }
+    b.clear()
+    request(mut b, 2, 0, [manager, (POINTER_MANAGER.len() + 1).to_u32()])
+    b.push_str(POINTER_MANAGER)
+    b.push_byte(0)
+    while b.len() % 4 != 0 { b.push_byte(0) }
+    b.push_u32_le(1) // interface version
+    b.push_u32_le(4) // manager id
+    b.put_u32_le(4, b.len().to_u32() << 16)
+    request(mut b, 4, 0, [0, 5]) // create_virtual_pointer(default seat)
+    request(mut b, 1, 0, [6])
+    std.sys.Net.send(fd, b.view_of())?
+    if roundtrip(fd, 6)? == 0 || !verified(target, true)? { return 1 }
+    let current = cursor()?
+    if current.x != p.x || current.y != p.y { return 1 }
+    b.clear()
+    request(mut b, 5, 2, [timestamp(), 272, 1]) // BTN_LEFT pressed
+    request(mut b, 5, 4, []) // frame
+    std.sys.Net.send(fd, b.view_of())?
+    for step in 1..17 {
+        std.sys.Clock.sleep(std.time.millis(12))
+        let x = p.x + (q.x - p.x) * step.to_i64() / 16
+        let y = p.y + (q.y - p.y) * step.to_i64() / 16
+        b.clear()
+        request(mut b, 5, 1, [timestamp(), x.to_u32(), y.to_u32(), width.to_u32(), height.to_u32()])
+        request(mut b, 5, 4, [])
+        std.sys.Net.send(fd, b.view_of())?
+    }
+    b.clear()
+    request(mut b, 5, 2, [timestamp(), 272, 0])
+    request(mut b, 5, 4, [])
+    request(mut b, 1, 0, [7])
+    std.sys.Net.send(fd, b.view_of())?
+    if roundtrip(fd, 7)? == 0 { return 1 }
+    let after = cursor()?
+    if after.x != q.x || after.y != q.y { std.sys.Stdio.eprintln("Drag missed endpoint"); return 1 }
+    0
+}
+
+test "Wayland button frame header" {
+    let b = std.bytes.Bytes.new()
+    request(mut b, 5, 2, [12, 272, 1])
+    assert b.len() == 20 && std.bytes.load_u32_le(b.view_of(), 4) == 0x00140002
+}

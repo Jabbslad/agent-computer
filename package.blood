@@ -1,6 +1,6 @@
 Package {
     name: "computer"
-    version: "0.1.0"
+    version: "0.2.0"
     entry: "computer.main"
     ffi: Ffi {
         symbols: ["atspi_*", "g_free", "g_object_unref", "setenv", "unsetenv", "umask", "alarm"]

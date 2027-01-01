@@ -4,11 +4,24 @@ namespace computer
 priv struct Workspace { id: i64 = 0, name: str = "" }
 
 @derive(std.Json)
-priv struct Monitor { name: str, activeWorkspace: Workspace, specialWorkspace: Workspace }
+priv struct Monitor {
+    name: str
+    activeWorkspace: Workspace
+    specialWorkspace: Workspace
+    width: i64 = 0
+    height: i64 = 0
+    scale: f64 = 1.0
+    x: i64 = 0
+    y: i64 = 0
+}
 
 @derive(std.Json)
 priv struct Window {
     class: str
+    address: str = ""
+    pid: i64 = 0
+    visible: bool = true
+    acceptsInput: bool = true
     mapped: bool
     hidden: bool
     workspace: Workspace
@@ -47,22 +60,22 @@ priv fn cursor() -> Point needs { std.sys.Process } fails { std.sys.IoError, std
     std.json.decode(capture(["hyprctl", "-j", "cursorpos"])?)?
 }
 
-priv fn click(x: i64, y: i64) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+priv fn move_to(x: i64, y: i64) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
     let before = cursor()?
     if run(["wlrctl", "pointer", "move", "${x - before.x}", "${y - before.y}"])? != 0 { return 1 }
     let after = cursor()?
     if after.x != x || after.y != y {
-        std.sys.Stdio.eprintln("Pointer missed target; not clicking")
+        std.sys.Stdio.eprintln("Pointer missed target; stopping")
         return 1
     }
-    run(["wlrctl", "pointer", "click"])?
+    0
 }
 
 // A crop of visible pixels, not a capture of a hidden or obscured surface.
 priv fn window_box(name: str, windows: std.Vec<Window>, screens: std.Vec<Monitor>) -> str {
     let box = ""
     for w in windows {
-        if !w.mapped || w.hidden || w.class != name { continue }
+        if !w.mapped || w.hidden || !w.visible || !matches(w, name) { continue }
         for screen in screens {
             if w.workspace.id == screen.activeWorkspace.id || (screen.specialWorkspace.id != 0 && w.workspace.id == screen.specialWorkspace.id) {
                 if box != "" || w.at.len() != 2 || w.size.len() != 2 || w.size[0] <= 0 || w.size[1] <= 0 { return "" }

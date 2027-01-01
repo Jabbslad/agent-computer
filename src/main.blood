@@ -1,6 +1,6 @@
 namespace computer
 
-priv const USAGE: str = "agent-computer doctor|start|stop|status|show|hide|toggle|ask MESSAGE [--wait]\n  [--foreground] windows|monitors|layers|screenshot [--region X,Y,W,H | --window CLASS | --monitor NAME] [--scale N]\n  launch PROGRAM [ARGS...] | controls | read | press LABEL | type TEXT | key KEY | click X Y | scroll Y | watch\n"
+priv const USAGE: str = "agent-computer doctor|start|stop|status|show|hide|toggle|ask MESSAGE [--wait]\n  [--foreground] windows|monitors|layers|screenshot [--region X,Y,W,H | --window CLASS_OR_ADDRESS | --monitor NAME] [--scale N]\n  launch PROGRAM [ARGS...] | controls | read | press LABEL | watch | focus CLASS_OR_ADDRESS\n  type TEXT | key [MOD+...]KEY | move X Y | click X Y | drag X1 Y1 X2 Y2 | scroll Y\n  Append --window CLASS_OR_ADDRESS to input commands for verified focus and window-local coordinates.\n"
 
 priv fn run(argv: std.Vec<str>) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
     let cmd = std.sys.argv_command(argv)
@@ -70,7 +70,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.
         let dir = if host { runtime.clone() } else { "$runtime/ac" }
         if !host {
             if verb == "--ready" { return ready(dir)? }
-            if !valid_command(verb, n) { std.sys.Stdio.eprintln(USAGE); return 2 }
+            if !valid_command(verb, n, args) { std.sys.Stdio.eprintln(USAGE); return 2 }
             if start()? != 0 { return 1 }
             let .Some(session) = load_session(dir)? else { std.sys.Stdio.eprintln("No valid private desktop"); return 1 }
             if verb == "launch" { return launch(session, args)? }
@@ -79,14 +79,7 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.
         }
         if verb == "screenshot" { return screenshot(dir, args, i + 1)? }
         if inspect(verb) && n == 0 { return run(["hyprctl", "-j", if verb == "windows" { "clients" } else { verb }])? }
-        if verb == "type" || verb == "key" { return run(["wtype", if verb == "key" { "-k" } else { "--" }, args[1].clone()])? }
-        if verb == "scroll" { return run(["wlrctl", "pointer", "scroll", args[1].clone(), "0"])? }
-        if verb == "click" {
-            let x = std.num.parse_i64(args[1]) ?? -1
-            let y = std.num.parse_i64(args[2]) ?? -1
-            if x < 0 || y < 0 || x > 2147483647 || y > 2147483647 { return 2 }
-            return click(x, y)?
-        }
+        if verb == "focus" || input_count(verb) != 0 { return interact(args)? }
         if verb == "press" && args[1] != "" { return access(args[1], false)? }
         if verb == "controls" || verb == "read" { return access("", verb == "read")? }
         std.sys.Stdio.eprintln(USAGE)
@@ -94,16 +87,23 @@ pub fn main() -> u8 fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad, std.
     }
 }
 
-priv fn valid_command(verb: str, n: u64) -> bool {
+priv fn valid_command(verb: str, n: u64, args: std.Vec<str>) -> bool {
     if verb == "launch" { return n > 0 }
     if verb == "screenshot" { return true }
-    if verb == "click" { return n == 2 }
-    if verb == "type" || verb == "key" || verb == "scroll" || verb == "press" { return n == 1 }
+    if verb == "focus" || verb == "press" { return n == 1 && args[1] != "" }
+    let count = input_count(verb)
+    if count != 0 { return n == count || (n == count + 2 && args[n - 1] == "--window" && args[n] != "") }
     n == 0 && (inspect(verb) || verb == "watch" || verb == "controls" || verb == "read")
 }
 
 test "foreground permits inspection only" {
     assert inspect("screenshot")
     assert !inspect("click")
-    assert !inspect("launch")
+    assert !inspect("launch") && !inspect("focus") && !inspect("drag") && !inspect("move")
+}
+
+test "malformed window options cannot silently become untargeted input" {
+    assert !valid_command("click", 3, ["click", "12", "15", "--window"])
+    assert !valid_command("type", 3, ["type", "test", "--window", ""])
+    assert valid_command("drag", 6, ["drag", "0", "1", "2", "3", "--window", "editor"])
 }

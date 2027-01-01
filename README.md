@@ -67,6 +67,26 @@ agent-computer --help
 
 The desktop survives the agent exiting. `agent-computer stop` closes it and its managed apps; save work first. For startup failures see `journalctl --user -u agent-computer.service -b`. `doctor` doesn't test GPU buffer sharing, verify a keybinding, or guarantee that a particular app supports accessibility.
 
+## Targeted input (0.2)
+
+Use the exact `class` or `address` from `agent-computer windows`. If two apps share a class, use the current address; addresses are not stable across launches. `focus` prints the verified address. Targeted commands focus the window themselves.
+
+```sh
+agent-computer focus zenity
+agent-computer screenshot --window zenity
+agent-computer key ctrl+a --window zenity
+agent-computer type 'New text' --window zenity
+agent-computer move 50 100 --window zenity
+agent-computer click 50 100 --window zenity
+agent-computer drag 40 120 190 120 --window zenity
+```
+
+With `--window`, coordinates are logical pixels from the top left of the window. Without it they are desktop coordinates. Use an unscaled capture and choose coordinates for the actual layout. `scroll Y --window CLASS` requires the pointer to be inside the window; use `move` first. Positive Y scrolls down. Drag holds the left button and requires one scale-1 display at the origin and `zwlr_virtual_pointer_manager_v1`.
+
+`key` accepts XKB key names (`Return`, `Escape`, `Left`, `plus`) and modifiers `ctrl`, `alt`, `shift`, `super` and `altgr`, e.g. `ctrl+shift+t`. `type` enters literal text. Never supply secrets as arguments.
+
+Targeted input rechecks focus, PID and geometry before sending input. It conservatively refuses overlay layers and ambiguous pointer hits, including overlapping windows. This is not atomic: focus can still change during input. Inspect the result before continuing. `--window` does not scope accessibility commands. Foreground input remains disabled.
+
 ## License
 
 [MIT](LICENSE). See [third-party notices](THIRD-PARTY-NOTICES) for additional copyright and license terms.

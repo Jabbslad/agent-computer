@@ -1,0 +1,188 @@
+namespace computer
+
+priv fn matches(w: Window, name: str) -> bool {
+    if name.starts_with("0x") { return w.address == name }
+    name != "" && w.class == name
+}
+
+// Only a compositor-provided, validated hex address ever enters Lua.
+priv fn address_ok(address: str) -> bool {
+    if !address.starts_with("0x") || address.len() < 3 || address.len() > 18 { return false }
+    for i in 2..address.len() {
+        if !std.text.is_ascii_hexdigit(address.byte(i)) { return false }
+    }
+    true
+}
+
+priv fn clients() -> std.Vec<Window> needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    std.json.decode(capture(["hyprctl", "-j", "clients"])?)?
+}
+
+priv fn focus(name: str) -> std.Option<Window> needs { std.sys.Host } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    let address = ""
+    let pid: i64 = 0
+    for w in clients()? {
+        if !w.mapped || w.hidden || !w.acceptsInput || !matches(w, name) { continue }
+        if address != "" {
+            std.sys.Stdio.eprintln("Ambiguous window class; use an address from windows")
+            return .None
+        }
+        if !address_ok(w.address) { return .None }
+        address = w.address.clone()
+        pid = w.pid
+    }
+    if address == "" { std.sys.Stdio.eprintln("No matching window"); return .None }
+    let _reply = capture(["hyprctl", "dispatch", "hl.dsp.focus({ window = \"address:$address\" })"])?
+    for _i in 0..20 {
+        let raw = capture(["hyprctl", "-j", "activewindow"])?
+        if raw != "{}" {
+            let w: Window = std.json.decode(raw)?
+            if w.address == address && w.pid == pid && w.mapped && w.visible && !w.hidden && w.acceptsInput && w.at.len() == 2 && w.size.len() == 2 {
+                return .Some(w)
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(15))
+    }
+    std.sys.Stdio.eprintln("Could not verify window focus")
+    .None
+}
+
+priv fn inside(w: Window, p: Point) -> bool {
+    w.at.len() == 2 && w.size.len() == 2 && p.x >= w.at[0] && p.y >= w.at[1] && p.x < w.at[0] + w.size[0] && p.y < w.at[1] + w.size[1]
+}
+
+@derive(std.Json, Copy)
+priv struct Layer { x: i64, y: i64, w: i64, h: i64 }
+
+@derive(std.Json)
+priv struct Output { levels: std.Map<str, std.Vec<Layer>> }
+
+// activewindow alone can still name an app behind an exclusive layer-shell popup.
+priv fn blocked(outputs: std.Map<str, Output>, point: std.Option<Point>) -> bool {
+    for output in outputs.values_view() {
+        for level in ["2", "3"] {
+            let .Some(layers) = output.levels.get_view(level) else { continue }
+            for layer in layers {
+                if level == "3" { return true }
+                if point is .Some(p) {
+                    if p.x >= layer.x && p.x < layer.x + layer.w && p.y >= layer.y && p.y < layer.y + layer.h { return true }
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn verified(target: std.Option<Window>, pointer: bool) -> bool needs { std.sys.Host } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    let .Some(w) = target else { return true }
+    let layers: std.Map<str, Output> = std.json.decode(capture(["hyprctl", "-j", "layers"])?)?
+    let point: std.Option<Point> = if pointer { .Some(cursor()?) } else { .None }
+    if blocked(layers, point) { return false }
+    if point is .Some(p) {
+        if !inside(w, p) { return false }
+        for other in clients()? {
+            if other.address != w.address && other.mapped && other.visible && !other.hidden && other.acceptsInput && inside(other, p) { return false }
+        }
+    }
+    let current: Window = std.json.decode(capture(["hyprctl", "-j", "activewindow"])?) ?? { return false }
+    current.address == w.address && current.pid == w.pid && current.visible && !current.hidden && current.mapped && current.acceptsInput && current.at == w.at && current.size == w.size
+}
+
+priv fn key_command(combo: str) -> std.Vec<str> {
+    let parts = combo.split("+")
+    if parts.is_empty() || parts.len() > 6 { return [] }
+    let cmd: std.Vec<str> = ["wtype"]
+    for i in 0..parts.len() - 1 {
+        let part = std.text.ascii_lower_str(parts[i])
+        let mod = if part == "super" || part == "win" { "logo" } else { part }
+        if mod != "ctrl" && mod != "shift" && mod != "alt" && mod != "altgr" && mod != "logo" { return [] }
+        if cmd.contains(mod) { return [] }
+        cmd.push("-M")
+        cmd.push(mod)
+    }
+    let key = parts[parts.len() - 1].clone()
+    if key.is_empty() || key.starts_with("-") { return [] }
+    cmd.push("-k")
+    cmd.push(key)
+    cmd
+}
+
+priv fn coordinates(args: std.Vec<str>, index: u64, target: std.Option<Window>) -> std.Option<Point> {
+    let x = std.num.parse_i64(args[index]) ?? -1
+    let y = std.num.parse_i64(args[index + 1]) ?? -1
+    if x < 0 || y < 0 || x > 2147483647 || y > 2147483647 { return .None }
+    if target is .Some(w) {
+        if x >= w.size[0] || y >= w.size[1] { return .None }
+        return .Some(Point { x: x + w.at[0], y: y + w.at[1] })
+    }
+    .Some(Point { x, y })
+}
+
+priv fn interact(args: std.Vec<str>) -> u8 needs { std.sys.Host, Posix } fails { std.sys.IoError, std.sys.Nonzero, std.json.Bad } {
+    let verb = args[0].clone()
+    if verb == "focus" {
+        if focus(args[1])? is .Some(w) { std.sys.Stdio.write_out("${w.address}\n")?; return 0 }
+        return 1
+    }
+    let count = input_count(verb)
+    if verb == "scroll" {
+        let delta = std.num.parse_i64(args[1]) ?? 0
+        if delta == 0 || delta < -32767 || delta > 32767 { return 2 }
+    }
+    let target: std.Option<Window> = .None
+    if args.len() == count + 3 {
+        target = focus(args[count + 2])?
+        if target is .None { return 1 }
+    }
+    if verb == "type" || verb == "key" || verb == "scroll" {
+        let cmd: std.Vec<str> = if verb == "key" {
+            key_command(args[1])
+        } else if verb == "type" {
+            ["wtype", "--", args[1].clone()]
+        } else {
+            ["wlrctl", "pointer", "scroll", args[1].clone(), "0"]
+        }
+        if cmd.is_empty() { std.sys.Stdio.eprintln("Invalid shortcut; e.g. ctrl+shift+t"); return 2 }
+        if !verified(target, verb == "scroll")? { std.sys.Stdio.eprintln("Target lost focus, moved or is obscured"); return 1 }
+        return run(cmd)?
+    }
+    let .Some(p) = coordinates(args, 1, target) else { return 2 }
+    let end: std.Option<Point> = if verb == "drag" { coordinates(args, 3, target) } else { .Some(p) }
+    let .Some(q) = end else { return 2 }
+    if move_to(p.x, p.y)? != 0 { return 1 }
+    if !verified(target, true)? { std.sys.Stdio.eprintln("Target lost focus, moved or is obscured"); return 1 }
+    if verb == "move" { return 0 }
+    if verb == "drag" { return drag(p, q, target)? }
+    let final = cursor()?
+    if final.x != p.x || final.y != p.y { std.sys.Stdio.eprintln("Pointer moved; not clicking"); return 1 }
+    run(["wlrctl", "pointer", "click"])?
+}
+
+priv fn input_count(verb: str) -> u64 {
+    if verb == "drag" { return 4 }
+    if verb == "click" || verb == "move" { return 2 }
+    if verb == "key" || verb == "type" || verb == "scroll" { return 1 }
+    0
+}
+
+test "shortcuts preserve named keys and reject invalid modifiers" {
+    assert key_command("Ctrl+Shift+t") == ["wtype", "-M", "ctrl", "-M", "shift", "-k", "t"]
+    assert key_command("Return") == ["wtype", "-k", "Return"]
+    assert key_command("foo+x").is_empty() && key_command("super+logo+t").is_empty() && key_command("ctrl+").is_empty()
+}
+
+test "targeted input refuses overlays and points on the bar" {
+    let bar: std.Map<str, Output> = std.json.decode("{\"A\":{\"levels\":{\"2\":[{\"x\":0,\"y\":0,\"w\":100,\"h\":26}]}}}")?
+    assert blocked(bar, .Some(Point { x: 50, y: 25 }))
+    assert !blocked(bar, .Some(Point { x: 50, y: 26 }))
+    let overlay: std.Map<str, Output> = std.json.decode("{\"A\":{\"levels\":{\"3\":[{\"x\":0,\"y\":0,\"w\":100,\"h\":100}]}}}")?
+    assert blocked(overlay, .None)
+}
+
+test "window guard and local coordinates" {
+    let w = Window { class: "editor", address: "0xabc", mapped: true, hidden: false, workspace: Workspace {}, at: [50, 40], size: [100, 80] }
+    assert matches(w, "editor") && matches(w, "0xabc") && !matches(w, "edit")
+    assert address_ok(w.address) && !address_ok("0xab\";")
+    assert inside(w, Point { x: 50, y: 40 }) && !inside(w, Point { x: 150, y: 40 })
+    assert coordinates(["click", "0", "80"], 1, .Some(w)) is .None
+}
