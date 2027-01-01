@@ -67,6 +67,33 @@ agent-computer --help
 
 The desktop survives the agent exiting. `agent-computer stop` closes it and its managed apps; save work first. For startup failures see `journalctl --user -u agent-computer.service -b`. `doctor` doesn't test GPU buffer sharing, verify a keybinding, or guarantee that a particular app supports accessibility.
 
+## Waits and assertions (0.3)
+
+Use `expect` to check once and `wait` to block until a condition matches. Both operate on the private desktop only. Check the actual outcome after an action, not just whether the input command succeeded.
+
+```sh
+agent-computer wait window firefox --timeout 10s
+agent-computer expect focused firefox
+agent-computer wait control 'Save'
+agent-computer wait text 'Saved' --timeout 1500ms --json
+agent-computer expect layer quickshell-bar
+agent-computer wait layer quickshell-panel --not
+agent-computer wait gone firefox
+```
+
+- `window` matches any mapped window with the exact class or address, including windows on inactive workspaces. `focused` checks the active window. `gone` is shorthand for `window ... --not`.
+- `layer` matches an exact layer-shell namespace on any output. Presence doesn't imply a transition has finished or a frame has rendered.
+- `control` matches an exact accessible name. `text` searches accessible names and the first 4,096 characters of accessible text fields by case-sensitive substring, excluding password text roles. These checks span the nested accessibility tree, not just the focused window. They cannot see pixels or content that an app doesn't expose. Don't pass sensitive text as arguments.
+- Append `--not` to negate a condition. A failed observation is not proof of absence. `wait` defaults to five seconds after session setup. `--timeout` takes a positive whole number with `ms` or `s` (up to one hour). Desktop startup and an in-flight system call can add time to the elapsed duration.
+
+Hyprland waits subscribe to compositor events before checking state. Accessibility waits use AT-SPI notifications and recheck every 500 ms if apps omit events. No background watcher stays running.
+
+For these two commands, `--json` prints one result on stdout without repeating the search text. Exit codes: `0` matched, `1` observation failed, `2` invalid arguments, `3` assertion failed, `5` timeout. Without `--json`, success is silent and errors go to stderr.
+
+```json
+{"ok":false,"code":5,"status":"timeout","elapsed_ms":1516}
+```
+
 ## Targeted input (0.2)
 
 Use the exact `class` or `address` from `agent-computer windows`. If two apps share a class, use the current address; addresses are not stable across launches. `focus` prints the verified address. Targeted commands focus the window themselves.

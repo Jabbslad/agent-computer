@@ -3,6 +3,7 @@ namespace computer
 // libatspi's GError** is optional. Do not activate a control if traversal failed.
 priv extern service Spi {
     fn init() -> i32 = "atspi_init"
+    fn timeout(ms: i32, startup: i32) = "atspi_set_timeout"
     fn desktop(index: i32) -> u64 = "atspi_get_desktop"
     fn count(node: u64, error: u64) -> i32 = "atspi_accessible_get_child_count"
     fn child(node: u64, index: i32, error: u64) -> u64 = "atspi_accessible_get_child_at_index"
@@ -24,36 +25,57 @@ priv fn take_string(value: std.Option<std.ffi.CStr>) -> str needs { Spi } {
     text
 }
 
-priv fn access(target: str, reading: bool) -> u8 needs { Spi, Posix, std.sys.Stdio } fails { std.sys.IoError } {
+priv fn access(target: str, reading: bool) -> u8 needs { Spi, Posix, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let _previous = Posix.alarm(15)
     if Spi.init() != 0 { return 1 }
+    scan(target, reading, false, 0)?
+}
+
+// Search returns 0 for a match, 3 for absence, and 1 for an incomplete tree.
+// Never interpret a failed traversal as proof that something disappeared.
+priv fn scan(target: str, reading: bool, search: bool, deadline: u64) -> u8 needs { Spi, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
     let root = Spi.desktop(0)
     if root == 0 { return 1 }
     let queue: std.Vec<u64> = [root]
     let at: u64 = 0
     let selected: u64 = 0
+    defer {
+        for i in at..queue.len() { Spi.unref(queue[i]) }
+        if selected != 0 { Spi.unref(selected) }
+    }
     while at < queue.len() {
+        if deadline != 0 && std.sys.Clock.now() >= deadline { return 5 }
         let obj = queue[at]
         at += 1
+        defer Spi.unref(obj)
         let label = take_string(Spi.name(obj, 0))
         let role = take_string(Spi.role(obj, 0))
-        if target == "" {
-            let include_text = reading && role != "password text" && role != "invalid"
-            let row: std.Vec<str> = [role, label]
-            if include_text {
-                let text = Spi.text_iface(obj)
-                if text != 0 {
-                    row.push(take_string(Spi.text(text, 0, 4096, 0)))
-                    Spi.unref(text)
-                }
+        let include_text = reading && role != "password text" && role != "invalid"
+        if search && (role == "invalid" || role == "") { return 1 }
+        if search && !reading && label == target { return 0 }
+        let value: std.Option<str> = .None
+        if include_text {
+            if search && label.contains(target) { return 0 }
+            let text = Spi.text_iface(obj)
+            if text != 0 {
+                let raw = Spi.text(text, 0, 4096, 0)
+                Spi.unref(text)
+                if search && raw is .None { return 1 }
+                value = .Some(take_string(raw))
             }
+        }
+        if search {
+            if value is .Some(s) && s.contains(target) { return 0 }
+        } else if target == "" {
+            let row: std.Vec<str> = [role, label]
+            if value is .Some(s) { row.push(s) }
             std.sys.Stdio.write_out(std.json.encode(row))?
             std.sys.Stdio.write_out("\n")?
         } else if label == target && role != "label" {
             let action = Spi.action(obj)
             if action != 0 {
                 if Spi.actions(action, 0) <= 0 { Spi.unref(action) }
-                else if selected != 0 { std.sys.Stdio.eprintln("Ambiguous control"); return 2 }
+                else if selected != 0 { Spi.unref(action); std.sys.Stdio.eprintln("Ambiguous control"); return 2 }
                 else { selected = action }
             }
         }
@@ -61,25 +83,28 @@ priv fn access(target: str, reading: bool) -> u8 needs { Spi, Posix, std.sys.Std
         if count < 0 && target != "" { return 1 }
         let k: i32 = 0
         while k < count {
+            if deadline != 0 && std.sys.Clock.now() >= deadline { return 5 }
             if queue.len() >= 1024 { std.sys.Stdio.eprintln("Accessibility tree too large"); return 1 }
             let child = Spi.child(obj, k, 0)
             if child != 0 { queue.push(child) } else if target != "" { return 1 }
             k += 1
         }
-        Spi.unref(obj)
     }
+    if search { return 3 }
     if target != "" {
         if selected == 0 { std.sys.Stdio.eprintln("No matching control"); return 1 }
         let pressed = Spi.press(selected, 0, 0)
-        Spi.unref(selected)
         if pressed == 0 { return 1 }
     }
     0
 }
 
 test "private accessibility registry" {
-    provide { Spi } {
-        assert Spi.init() == 0
+    provide { Spi, Events, std.sys.Host } {
+        let .Some(missing) = condition(["wait", "control", "nonexistent test control", "--timeout", "200ms"]) else { assert false; return }
+        let started = std.sys.Clock.now()
+        assert access_wait(missing, started + 200000000)? == 5
+        assert std.sys.Clock.now() >= started + 200000000
         let root = Spi.desktop(0)
         assert root != 0
         assert take_string(Spi.role(root, 0)) == "desktop frame"

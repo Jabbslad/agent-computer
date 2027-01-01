@@ -51,8 +51,8 @@ priv fn inside(w: Window, p: Point) -> bool {
     w.at.len() == 2 && w.size.len() == 2 && p.x >= w.at[0] && p.y >= w.at[1] && p.x < w.at[0] + w.size[0] && p.y < w.at[1] + w.size[1]
 }
 
-@derive(std.Json, Copy)
-priv struct Layer { x: i64, y: i64, w: i64, h: i64 }
+@derive(std.Json)
+priv struct Layer { x: i64, y: i64, w: i64, h: i64, r#namespace: str = "" }
 
 @derive(std.Json)
 priv struct Output { levels: std.Map<str, std.Vec<Layer>> }

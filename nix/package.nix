@@ -43,7 +43,7 @@ let
 in
 stdenv.mkDerivation {
   pname = "agent-computer";
-  version = "0.2.0";
+  version = "0.3.0";
   src = ../.;
   buildInputs = libraries;
   nativeBuildInputs = [
@@ -79,6 +79,8 @@ stdenv.mkDerivation {
   installCheckPhase = ''
     $out/bin/agent-computer --help
     if $out/bin/agent-computer --foreground click 0 0; then exit 1; else test $? = 2; fi
+    if $out/bin/agent-computer wait window test --timeout 0s --json >report; then exit 1; else test $? = 2; fi
+    grep -F '"status":"invalid_arguments"' report
   '';
   meta = {
     mainProgram = "agent-computer";

@@ -1,9 +1,9 @@
 Package {
     name: "computer"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "computer.main"
     ffi: Ffi {
-        symbols: ["atspi_*", "g_free", "g_object_unref", "setenv", "unsetenv", "umask", "alarm"]
+        symbols: ["atspi_*", "g_free", "g_object_unref", "setenv", "unsetenv", "umask", "alarm", "g_timeout_add", "g_source_remove", "g_main_loop_*", "g_boxed_free", "ac_event", "ac_tick"]
         linux: Link { libs: ["atspi", "glib-2.0", "gobject-2.0"] }
     }
 }
